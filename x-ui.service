@@ -4,6 +4,10 @@ After=network.target
 Wants=network.target
 
 [Service]
+RuntimeDirectory=chitanda-replay
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+Environment="CHITANDA_STATE_DIR=/run/chitanda-replay"
 Environment="XRAY_VMESS_AEAD_FORCED=false"
 Environment="XUI_DEBUG=true"
 Type=simple

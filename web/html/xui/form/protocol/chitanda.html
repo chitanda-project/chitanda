@@ -39,11 +39,11 @@
     <!-- Replay File (Persistent Cache) -->
     <a-form-item label="防重放模式 (Anti-Replay)">
         <a-select :value="getChitandaReplayType()" @change="setChitandaReplayType" :dropdown-class-name="themeSwitcher.currentTheme">
-            <a-select-option value="none">⚡ 纯内存模式 (推荐：零磁盘开销，重启重置)</a-select-option>
-            <a-select-option value="auto_port">💾 端口独立落盘 (/etc/x-ui/replay_[端口].db)</a-select-option>
+            <a-select-option value="none">⚡ 默认优化模式 (推荐：Linux tmpfs 共享目录，重启保留)</a-select-option>
+            <a-select-option value="auto_port">💾 显式磁盘落盘 (/var/lib/chitanda/replay_[端口].db，仅断电持久化)</a-select-option>
         </a-select>
-        <div v-if="!inbound.settings.replay_file" style="font-size: 12px; color: #1890ff; margin-top: 4px;">
-            <a-icon type="info-circle" /> 内存滑动窗口防重放（轻量极速，TLS 模式天然免疫外层重放）
+        <div v-if="getChitandaReplayType() === 'none'" style="font-size: 12px; color: #1890ff; margin-top: 4px;">
+            <a-icon type="info-circle" /> 自动使用 <code>CHITANDA_STATE_DIR</code> / Linux <code>tmpfs</code> 共享目录（零虚拟盘 fsync 抖动，进程重启保留）
         </div>
         <div v-else style="font-size: 12px; color: #52c41a; margin-top: 4px;">
             <a-icon type="check-circle" /> 持久落盘文件：<code>[[ inbound.settings.replay_file ]]</code>

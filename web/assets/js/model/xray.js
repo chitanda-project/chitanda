@@ -2065,7 +2065,7 @@ Inbound.ChitandaSettings = class extends Inbound.Settings {
     }
 
     toJson() {
-        return {
+        const result = {
             clients: Inbound.ChitandaSettings.toJsonArray(this.chitandas),
             psk: (this.chitandas && this.chitandas[0]) ? this.chitandas[0].password : (this.psk || ''),
             path: this.path,
@@ -2073,8 +2073,11 @@ Inbound.ChitandaSettings = class extends Inbound.Settings {
             strict_sni: this.strict_sni,
             fallback: this.fallback,
             server_id: this.server_id,
-            replay_file: this.replay_file,
         };
+        if (this.replay_file) {
+            result.replay_file = this.replay_file;
+        }
+        return result;
     }
 };
 

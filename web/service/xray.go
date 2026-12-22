@@ -3,6 +3,7 @@ package service
 import (
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 
 	"x-ui/logger"
@@ -141,6 +142,12 @@ func (s *XrayService) GetXrayConfig() (*xray.Config, error) {
 				if len(chitandaUsers) > 0 {
 					delete(settings, "psk")
 					settings["users"] = chitandaUsers
+				}
+				if rf, ok := settings["replay_file"].(string); ok {
+					trimmed := strings.TrimSpace(rf)
+					if trimmed == "" || isLegacyChitandaReplayFile(trimmed) {
+						delete(settings, "replay_file")
+					}
 				}
 			} else {
 				settings["clients"] = final_clients

@@ -19,9 +19,15 @@
         dbInbound: new DBInbound(),
         ok() {
             if (inModal.inbound && inModal.inbound.protocol === Protocols.CHITANDA && inModal.inbound.settings) {
-                if (inModal.inbound.settings.replay_file) {
+                const rf = (inModal.inbound.settings.replay_file || '').trim();
+                const isLegacy = rf.startsWith('/etc/x-ui/replay_') && rf.endsWith('.db');
+                if (!rf || isLegacy) {
+                    inModal.inbound.settings.replay_file = '';
+                } else {
                     const port = inModal.inbound.port || 'default';
-                    inModal.inbound.settings.replay_file = `/etc/x-ui/replay_${port}.db`;
+                    if (rf.startsWith('/var/lib/chitanda/replay_') && rf.endsWith('.db')) {
+                        inModal.inbound.settings.replay_file = `/var/lib/chitanda/replay_${port}.db`;
+                    }
                 }
             }
             ObjectUtil.execute(inModal.confirm, inModal.inbound, inModal.dbInbound);
@@ -174,7 +180,11 @@
             },
             getChitandaReplayType() {
                 if (!this.inModal.inbound.settings) return 'none';
-                return this.inModal.inbound.settings.replay_file ? 'auto_port' : 'none';
+                const rf = (this.inModal.inbound.settings.replay_file || '').trim();
+                if (!rf || (rf.startsWith('/etc/x-ui/replay_') && rf.endsWith('.db'))) {
+                    return 'none';
+                }
+                return 'auto_port';
             },
             setChitandaReplayType(val) {
                 if (!this.inModal.inbound.settings) return;
@@ -182,7 +192,7 @@
                     this.inModal.inbound.settings.replay_file = '';
                 } else if (val === 'auto_port') {
                     const port = this.inModal.inbound.port || 'default';
-                    this.inModal.inbound.settings.replay_file = `/etc/x-ui/replay_${port}.db`;
+                    this.inModal.inbound.settings.replay_file = `/var/lib/chitanda/replay_${port}.db`;
                 }
             },
             async getNewX25519Cert() {
@@ -200,7 +210,10 @@
             'inModal.inbound.port'(newPort) {
                 if (this.inModal.inbound && this.inModal.inbound.protocol === Protocols.CHITANDA && this.inModal.inbound.settings) {
                     if (this.getChitandaReplayType() === 'auto_port') {
-                        this.inModal.inbound.settings.replay_file = `/etc/x-ui/replay_${newPort || 'default'}.db`;
+                        const rf = (this.inModal.inbound.settings.replay_file || '').trim();
+                        if (rf.startsWith('/var/lib/chitanda/replay_') && rf.endsWith('.db')) {
+                            this.inModal.inbound.settings.replay_file = `/var/lib/chitanda/replay_${newPort || 'default'}.db`;
+                        }
                     }
                 }
             }
