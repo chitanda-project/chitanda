@@ -38,12 +38,11 @@ type ReplayCache struct {
 	persistErr  error
 	syncedTx    uint64
 	currentTx   uint64
-	stopCh      chan struct{}
-	doneCh      chan struct{}
+	syncing     bool
+	syncFile    func(*os.File) error
 	lockFile    *os.File
 	sharedPath  string
 	sharedRefs  int
-	stopOnce    sync.Once
 	closed      bool
 }
 
@@ -109,8 +108,7 @@ func OpenReplayCache(path string, now time.Time) (*ReplayCache, error) {
 		file:       file,
 		path:       path,
 		persistent: true,
-		stopCh:     make(chan struct{}),
-		doneCh:     make(chan struct{}),
+		syncFile:   (*os.File).Sync,
 		lockFile:   lockFile,
 	}
 	cache.cond = sync.NewCond(&cache.mu)
@@ -118,44 +116,39 @@ func OpenReplayCache(path string, now time.Time) (*ReplayCache, error) {
 		_ = file.Close()
 		return nil, err
 	}
-	go cache.groupCommitLoop()
 	success = true
 	return cache, nil
 }
 
-func (c *ReplayCache) groupCommitLoop() {
-	ticker := time.NewTicker(2 * time.Millisecond)
-	defer ticker.Stop()
-	defer close(c.doneCh)
-
-	for {
-		select {
-		case <-c.stopCh:
-			c.mu.Lock()
-			if c.file != nil && c.currentTx > c.syncedTx {
-				if err := c.file.Sync(); err != nil {
-					_ = c.markPersistenceFailure(err)
-				} else {
-					c.syncedTx = c.currentTx
-				}
-				c.cond.Broadcast()
-			}
-			c.mu.Unlock()
-			return
-		case <-ticker.C:
-			c.mu.Lock()
-			if c.file != nil && c.currentTx > c.syncedTx {
-				err := c.file.Sync()
-				if err != nil {
-					_ = c.markPersistenceFailure(err)
-				} else {
-					c.syncedTx = c.currentTx
-				}
-				c.cond.Broadcast()
-			}
-			c.mu.Unlock()
+// commit is called with mu held. The first writer starts a sync immediately.
+// Writers arriving during I/O append to the next group. Only the snapshot
+// taken before Sync is durable, even if the OS also flushed later appends.
+func (c *ReplayCache) commit(tx uint64) error {
+	for c.syncedTx < tx && c.persistErr == nil {
+		if c.syncing {
+			c.cond.Wait()
+			continue
 		}
+		c.syncing = true
+		// FlushFileBuffers is expensive on Windows. Let already-runnable
+		// writers join this snapshot without a timer or a fixed delay.
+		if runtime.GOOS == "windows" {
+			c.mu.Unlock()
+			runtime.Gosched()
+			c.mu.Lock()
+		}
+		file, target := c.file, c.currentTx
+		c.mu.Unlock()
+		err := c.syncFile(file)
+		c.mu.Lock()
+		c.syncing = false
+		if err != nil {
+			return c.markPersistenceFailure(err)
+		}
+		c.syncedTx = target
+		c.cond.Broadcast()
 	}
+	return c.persistErr
 }
 
 func (c *ReplayCache) load(now time.Time) error {
@@ -205,6 +198,11 @@ func (c *ReplayCache) Check(nonce string, now time.Time) bool {
 func (c *ReplayCache) Accept(nonce string, now time.Time) (bool, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	// Compaction replaces the file. Wait before checking membership so
+	// another writer cannot admit the same nonce while we release mu.
+	for c.writesSince >= replayCompactAfter && c.syncing && c.persistErr == nil && !c.closed {
+		c.cond.Wait()
+	}
 	if c.closed {
 		return false, errors.New("replay cache is closed")
 	}
@@ -248,11 +246,8 @@ func (c *ReplayCache) Accept(nonce string, now time.Time) (bool, error) {
 	heap.Push(&c.expiryQueue, replayExpiry{nonce: nonce, expiry: expiry})
 
 	if c.persistent && thisTx > 0 {
-		for c.syncedTx < thisTx && c.persistErr == nil {
-			c.cond.Wait()
-		}
-		if c.persistErr != nil {
-			return false, c.persistErr
+		if err := c.commit(thisTx); err != nil {
+			return false, err
 		}
 	}
 	return true, nil
@@ -341,12 +336,11 @@ func (c *ReplayCache) Close() error {
 	}
 	c.mu.Lock()
 	c.closed = true
-	c.mu.Unlock()
-	if c.stopCh != nil {
-		c.stopOnce.Do(func() { close(c.stopCh) })
-		<-c.doneCh
+	// No new admissions can start. Drain existing batches before closing
+	// or releasing the exclusive lock on the replay file.
+	for c.syncing || (c.persistErr == nil && c.currentTx > c.syncedTx) {
+		c.cond.Wait()
 	}
-	c.mu.Lock()
 	defer c.mu.Unlock()
 	defer func() {
 		if c.lockFile != nil {

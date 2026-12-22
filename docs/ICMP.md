@@ -35,3 +35,27 @@ traffic uses H2. Stream and H1 use the plain-UDP listener.
 For intermediate L4 forwarders (such as IEPL port-forwarding with realm),
 ensure UDP forwarding is enabled alongside TCP for the node port so that
 Chitanda datagrams (UDP and ICMP) are seamlessly relayed to the landing server.
+
+## Periodic probes on Mihomo
+
+For probes sent once per minute, merge the following field into the existing
+TUN configuration to keep the local ICMP association between probes.
+
+```yaml
+tun:
+  icmp-timeout: 90
+```
+
+The value is in seconds. Mihomo applies it to all TUN ICMP destinations.
+Longer timeouts retain idle sockets and route selections longer. Keep shorter
+timeouts on systems with many one-off targets or frequent route changes.
+The TUN mapping and the reply reader share the timeout. Recreate the TUN
+through its service manager, then verify policy routes and the UDP source port
+across two probe intervals. NAT and intermediate forwarders have independent
+idle timers and may still assign a different port.
+
+The plain UDP receiver records the first authenticated packet of each session
+in each ten-second timestamp bucket before forwarding it. Reusing the socket
+does not remove that durability requirement. The first writer starts a sync
+on demand. Writes arriving during a sync wait for a subsequent durable batch.
+Measure first packets separately from subsequent ones when comparing latency.
