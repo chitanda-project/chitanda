@@ -14,11 +14,19 @@ var sharedCaches = struct {
 	entries map[string]*ReplayCache
 }{entries: make(map[string]*ReplayCache)}
 
-// DefaultReplayPath contains no key material. Refuse ephemeral fallback if the
-// service account's persistent state directory cannot be created.
+// DefaultReplayPath contains no key material. Explicit CHITANDA_STATE_DIR is
+// always respected. Otherwise, Linux prefers a writable tmpfs runtime directory
+// (/run/chitanda-replay for root or $XDG_RUNTIME_DIR/chitanda-replay) to avoid
+// virtual-disk fsync stalls, falling back to the account's persistent config
+// directory (fail-closed if neither can be created).
 func DefaultReplayPath(identity string) (string, error) {
 	dir := os.Getenv("CHITANDA_STATE_DIR")
 	if dir == "" {
+		if candidate := preferredRuntimeReplayDir(); candidate != "" {
+			if err := os.MkdirAll(candidate, 0700); err == nil {
+				return filepath.Join(candidate, fmt.Sprintf("%x.cache", sha256.Sum256([]byte(identity)))), nil
+			}
+		}
 		base, err := persistentConfigDir()
 		if err != nil {
 			return "", err

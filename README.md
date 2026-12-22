@@ -99,7 +99,7 @@ Chitanda は、セルフホスト（自前運用）サーバー環境向けに�
 ### 升级注意（2026-10-13 重放、UDP 队列与接入修复）
 
 - `stream` / `h1` 的 Plain-UDP 现将非空 `server-id` 纳入密钥派生：客户端和服务端必须使用相同 ID 并一起升级。不自动试旧密钥；空 ID 保留旧格式，但不提供跨节点身份隔离。每个节点应设置唯一、稳定的 ID。
-- Xray 默认使用持久化重放状态，可用 `CHITANDA_STATE_DIR` 指定稳定可写目录；多个同进程入站共享状态。服务重启后已接纳的 UDP 时间桶拒绝再次转发，旧关联可能短暂丢包，新关联可立即建立。勿在重启/升级时清空状态文件。
+- Xray 默认将重放状态保存在共享文件并先 `Sync` 后转发：Linux 下若未显式设置 `CHITANDA_STATE_DIR` 或 `replay_file`，默认优先使用 `tmpfs` 运行时目录（root 为 `/run/chitanda-replay`，非 root 为 `$XDG_RUNTIME_DIR/chitanda-replay`）以消除虚拟盘 `fsync` 抖动，不可用时回退至账号持久目录；如需整机重启/断电后仍保留防重放记录，请显式设置 `CHITANDA_STATE_DIR`（如 `/var/lib/chitanda/replay`）。多个同进程入站共享状态。服务重启后已接纳的 UDP 时间桶拒绝再次转发，旧关联可能短暂丢包，新关联可立即建立。勿在重启/升级时清空状态文件。
 - QUIC/H3 接收队列、Xray Hub/虚拟连接和原生 UDP 路由加入资源预算与丢弃计数；Mihomo 修复真实 SOCKS 大缓冲占用及 deadline 刷新。扩容不是“任意网络零丢包”保证。
 - 修复与验收边界见 [2026-10-13 修复记录](docs/REPAIR_ACCEPTANCE_2026-10-13.md)。
 
