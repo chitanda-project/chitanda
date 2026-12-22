@@ -59,3 +59,30 @@ in each ten-second timestamp bucket before forwarding it. Reusing the socket
 does not remove that durability requirement. The first writer starts a sync
 on demand. Writes arriving during a sync wait for a subsequent durable batch.
 Measure first packets separately from subsequent ones when comparing latency.
+
+### Optional tmpfs state directory on Linux systemd hosts
+
+On virtualized disks where synchronous `fsync` adds 1–6 ms (or occasional I/O
+spikes) to the first packet in each ten-second bucket, you can opt in to storing
+the replay cache on `tmpfs` via the existing `CHITANDA_STATE_DIR` variable
+without modifying or rebuilding the binary:
+
+```ini
+# /etc/systemd/system/<service>.service.d/replay-tmpfs.conf
+[Service]
+RuntimeDirectory=chitanda-replay
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+Environment=CHITANDA_STATE_DIR=/run/chitanda-replay
+```
+
+- `RuntimeDirectoryPreserve=yes` keeps the cache across service crashes,
+  restarts, and in-place upgrades while still calling `file.Sync()`.
+- The default remains persistent disk storage. Using `/run` trades away only
+  full host-reboot / power-loss durability for the `±90s` replay window.
+- Ensure `/run` has enough free space (a compacted replay cache is typically a
+  few megabytes).
+- Copy any existing `*.cache` file into `/run/chitanda-replay/` while the
+  service is stopped before starting it with the drop-in.
+- Roll back by removing the drop-in, running `systemctl daemon-reload`, and
+  restarting the service.
