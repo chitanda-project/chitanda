@@ -34,8 +34,7 @@
       "settings": {
         "psk": "super-secure-pre-shared-key-sample-token",
         "server_id": "tokyo-node-01",
-        "transport": "stream",
-        "replay_file": "/etc/x-ui/replay_11323.db"
+        "transport": "stream"
       },
       "streamSettings": {
         "security": "none"

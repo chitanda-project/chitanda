@@ -362,8 +362,7 @@ proxies:
       "settings": {
         "psk": "your-32-byte-secure-pre-shared-key-here",
         "server_id": "tokyo-node-01",
-        "transport": "stream",
-        "replay_file": "/etc/x-ui/replay_11323.db"
+        "transport": "stream"
       },
       "streamSettings": { "security": "none" }
     },
@@ -519,7 +518,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/violetaini/chitanda/3x-ui/in
 
 ### 主な機能と特徴
 - **即時利用可能**: 3X-UI パネルのインストールから、最新の `xray-chitanda` カーネルの配備までを自動完了。
-- **全トランスポートモード対応**: インバウンド設定にて `h2`、`stream`、`h3`、`auto`、`h1` をネイティブ選択可能。証明書不要の `stream` モード選択時は TLS 証明書および SNI フォームを自動非表示化。`server_id` ノード識別バインドおよびポートごとの永続化リプレイ防止 DB（`/etc/x-ui/replay_[ポート].db`）に完全連動。
+- **全トランスポートモード対応**: インバウンド設定にて `h2`、`stream`、`h3`、`auto`、`h1` をネイティブ選択可能。証明書不要の `stream` モード選択時は TLS 証明書および SNI フォームを自動非表示化。`server_id` ノード識別バインドに対応し、デフォルトでは `replay_file` を省略して Linux `tmpfs` 共有リプレイキャッシュ（`/run/chitanda-replay`）を自動使用（旧 `/etc/x-ui/replay_[ポート].db` は設定生成時に自動移行）。
 - **全モード UDP ネイティブ対応**: Xray 原生 Plain-UDP Inbound とアンチリプレイウィンドウを搭載。単一ポートで TCP/UDP 同時待ち受けをサポートし、DNS クエリや UDP ゲーム通信の完全なプロキシに対応。
 - **大容量・長ストリーム安定性**: 8 KiB 超過時の書き込みバッファ溢れ（`ErrBufferFull`）を根絶。適応型動的分割（1380 B $\to$ 8 KiB $\to$ 32 KiB）がフル稼働し、単一コア最大 2,000 MB/s 超のスループットと長文 AI ストリーミングの継続性を保証。
 - **QR コード表示と一括エクスポート**: インバウンド管理メニューから Chitanda ノードの QR コード確認や一括エクスポート・共有が可能。

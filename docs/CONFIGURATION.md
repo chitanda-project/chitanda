@@ -277,7 +277,7 @@ Xray-core において、`chitanda` は **Inbound (サーバーインバウン�
 | `fallback` | String | いいえ | - | プローブ耐性フォールバック先 (例: `127.0.0.1:8080`、`unix:/run/nginx.sock`、外部 Web サイト等) |
 | `strict_sni` | String | いいえ | - | 厳格な SNI 検証ドメイン (指定 SNI と一致しない場合は強制フォールバック) |
 | `server_id` | String | いいえ | - | ノード識別子。`stream` TCP および `stream` / `h1` Plain-UDP に使用。非空 ID はクライアント側と一致させる。 |
-| `replay_file` | String | いいえ | - | 永続化リプレイ防止キャッシュのファイルパス (例: `/var/log/chitanda/replay.db`) |
+| `replay_file` | String | いいえ | - | 任意のリプレイ防止キャッシュファイルパス。省略時は Linux では `tmpfs` 共有ディレクトリ（`/run/chitanda-replay`）を自動使用し、再起動跨ぎのディスク永続化が必要な場合のみ明示指定する。 |
 
 ---
 
@@ -376,8 +376,7 @@ Xray-core において、`chitanda` は **Inbound (サーバーインバウン�
   "settings": {
     "psk": "super-secret-pre-shared-key-32bytes-min",
     "transport": "stream",
-    "server_id": "node-tokyo-01",
-    "replay_file": "/var/log/chitanda/stream_replay.db"
+    "server_id": "node-tokyo-01"
   },
   "streamSettings": { "security": "none" }
 }
