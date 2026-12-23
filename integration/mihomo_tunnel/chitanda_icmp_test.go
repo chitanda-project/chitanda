@@ -48,7 +48,8 @@ func (p *icmpRouteGroup) ListenPacketContext(context.Context, *C.Metadata) (C.Pa
 func TestChitandaICMPDialsCheckedLeafOnly(t *testing.T) {
 	pc := &icmpRoutePacketConn{chain: []string{"checked-chitanda"}}
 	group := &icmpRouteGroup{selected: &icmpRouteLeaf{pc: pc}}
-	got, handled, err := openChitandaICMPPacket(context.Background(), group, &C.Metadata{})
+	route := &icmpRoute{generation: icmpRouteGeneration.Load()}
+	got, handled, err := route.openChitandaICMPPacket(context.Background(), group, &C.Metadata{})
 	if err != nil || !handled || got != pc {
 		t.Fatalf("checked leaf not used: conn=%v handled=%v err=%v", got, handled, err)
 	}
@@ -57,6 +58,42 @@ func TestChitandaICMPDialsCheckedLeafOnly(t *testing.T) {
 	}
 	if len(pc.chain) != 2 || pc.chain[1] != "group" {
 		t.Fatalf("group chain lost: %v", pc.chain)
+	}
+}
+
+type icmpDirectLeaf struct{ C.Proxy }
+
+func (*icmpDirectLeaf) Type() C.AdapterType { return C.Direct }
+
+func TestChitandaICMPPolicyChange(t *testing.T) {
+	initial := Mode()
+	defer SetMode(initial)
+	SetMode(Rule)
+	inner := &icmpRouteGroup{selected: &icmpDirectLeaf{}}
+	outer := &icmpRouteGroup{selected: inner}
+	route := &icmpRoute{generation: icmpRouteGeneration.Load()}
+	_, handled, err := route.openChitandaICMPPacket(context.Background(), outer, &C.Metadata{})
+	SetMode(Rule)
+	if err != nil || handled || !route.valid() {
+		t.Fatalf("unchanged DIRECT route not reusable: %v", err)
+	}
+	inner.selected = &icmpRouteLeaf{pc: &icmpRoutePacketConn{}}
+	if route.valid() {
+		t.Fatal("nested selection change retained DIRECT")
+	}
+	route = &icmpRoute{generation: icmpRouteGeneration.Load()}
+	_, handled, err = route.openChitandaICMPPacket(context.Background(), outer, &C.Metadata{})
+	if err != nil || !handled || !route.valid() {
+		t.Fatalf("unchanged Chitanda route not reusable: %v", err)
+	}
+	SetMode(Direct)
+	if route.valid() {
+		t.Fatal("DIRECT mode retained proxy")
+	}
+	direct := &icmpRoute{generation: icmpRouteGeneration.Load()}
+	SetMode(Rule)
+	if direct.valid() || route.valid() {
+		t.Fatal("switching back to rule revived a stale route")
 	}
 }
 

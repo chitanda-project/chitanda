@@ -99,10 +99,27 @@ class PatchUDPSenderQueueTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             prepare = Path(root) / "listener" / "sing_tun" / "prepare.go"
             prepare.parent.mkdir(parents=True)
-            prepare.write_text('\t\tlog.Infoln("[ICMP] %s %s --> %s using DIRECT", network, source, destination)\n', encoding="utf-8")
+            prepare.write_text('\t\tlog.Infoln("[ICMP] %s %s --> %s using DIRECT", network, source, destination)\n'
+                               '\t\treturn directRouteDestination, nil\n', encoding="utf-8")
             inject_mihomo.patch_tun_icmp_route(root)
             inject_mihomo.patch_tun_icmp_route(root)
             self.assertIn("h.prepareChitandaICMP", prepare.read_text(encoding="utf-8"))
+            self.assertEqual(prepare.read_text(encoding="utf-8").count("trackICMPDestination("), 1)
+
+    def test_tun_icmp_invalidation_hooks(self):
+        with tempfile.TemporaryDirectory() as root:
+            tunnel = Path(root) / "tunnel" / "tunnel.go"
+            tunnel.parent.mkdir()
+            tunnel.write_text("func SetMode(m TunnelMode) {\n\tmode = m\n}\n"
+                              "\tsubRules = newSubRule\n\tconfigMux.Unlock()\n"
+                              "\tproviders = newProviders\n\tconfigMux.Unlock()\n", encoding="utf-8")
+            inject_mihomo.patch_tun_icmp_invalidation(root)
+            inject_mihomo.patch_tun_icmp_invalidation(root)
+            content = tunnel.read_text(encoding="utf-8")
+            self.assertEqual(content.count("icmpRouteGeneration.Add(1)"), 3)
+            tunnel.write_text(content.replace("providers = newProviders", "providers = next"), encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                inject_mihomo.patch_tun_icmp_invalidation(root)
 
     def test_tun_icmp_rule_selection_keeps_disabled_proxy_visible(self):
         with tempfile.TemporaryDirectory() as root:

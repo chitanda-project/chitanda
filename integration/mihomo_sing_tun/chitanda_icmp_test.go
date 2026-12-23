@@ -17,17 +17,59 @@ import (
 
 type failingICMPTunnel struct{ C.Tunnel }
 
-func (failingICMPTunnel) OpenChitandaICMP(context.Context, netip.Addr, netip.Addr) (net.PacketConn, bool, error) {
-	return nil, false, errors.New("simulated proxy failure")
+func (failingICMPTunnel) OpenChitandaICMP(context.Context, netip.Addr, netip.Addr) (net.PacketConn, bool, func() bool, error) {
+	return nil, false, nil, errors.New("simulated proxy failure")
 }
 
 func TestChitandaICMPProxyFailureDropsInsteadOfFakeReply(t *testing.T) {
 	handler := &ListenerHandler{ListenerHandler: &sing.ListenerHandler{
 		ListenerConfig: sing.ListenerConfig{Tunnel: failingICMPTunnel{}},
 	}}
-	_, handled, err := handler.prepareChitandaICMP(netip.MustParseAddr("198.18.0.2"), netip.MustParseAddr("1.1.1.1"), nil, time.Second)
+	_, handled, _, err := handler.prepareChitandaICMP(netip.MustParseAddr("198.18.0.2"), netip.MustParseAddr("1.1.1.1"), nil, time.Second)
 	if !handled || !errors.Is(err, tun.ErrDrop) {
 		t.Fatalf("expected fail-closed ICMP drop, handled=%v err=%v", handled, err)
+	}
+}
+
+type cacheTestDestination struct {
+	tun.DirectRouteDestination
+	closed int
+}
+
+func (d *cacheTestDestination) Close() error   { d.closed++; return nil }
+func (d *cacheTestDestination) IsClosed() bool { return d.closed != 0 }
+
+func TestChitandaICMPCacheReplacesRouteOnFirstPacket(t *testing.T) {
+	const timeout = 90 * time.Second
+	cache := tun.NewDirectRouteMapping(timeout)
+	key := tun.DirectRouteSession{
+		Source: netip.MustParseAddr("192.0.2.1"), Destination: netip.MustParseAddr("8.8.8.8"),
+	}
+	var created []*cacheTestDestination
+	var policy int
+	lookup := func() tun.DirectRouteDestination {
+		dest, err := cache.Lookup(key, func(age time.Duration) (tun.DirectRouteDestination, error) {
+			if age != timeout {
+				t.Fatalf("unexpected timeout %s", age)
+			}
+			d := &cacheTestDestination{}
+			created = append(created, d)
+			selected := policy
+			return trackICMPDestination(d, func() bool { return selected == policy }), nil
+		})
+		if err != nil || dest == nil || dest.IsClosed() {
+			t.Fatalf("lookup failed: %v", err)
+		}
+		return dest
+	}
+	for policy = 0; policy < 3; policy++ {
+		first := lookup()
+		if first != lookup() || len(created) != policy+1 {
+			t.Fatal("unchanged policy did not reuse cached ICMP route")
+		}
+		if policy > 0 && created[policy-1].closed != 1 {
+			t.Fatal("stale destination not closed exactly once")
+		}
 	}
 }
 

@@ -16,33 +16,51 @@ import (
 )
 
 type chitandaICMPOpener interface {
-	OpenChitandaICMP(context.Context, netip.Addr, netip.Addr) (net.PacketConn, bool, error)
+	OpenChitandaICMP(context.Context, netip.Addr, netip.Addr) (net.PacketConn, bool, func() bool, error)
 }
 
-func (h *ListenerHandler) prepareChitandaICMP(source, destination netip.Addr, routeContext tun.DirectRouteContext, timeout time.Duration) (tun.DirectRouteDestination, bool, error) {
+type trackedICMPDestination struct {
+	tun.DirectRouteDestination
+	valid func() bool
+}
+
+// sing-tun evicts and closes an unhealthy entry before constructing the
+// destination for the very same packet, including for a cached DIRECT route.
+func (d *trackedICMPDestination) IsClosed() bool {
+	return d.DirectRouteDestination.IsClosed() || !d.valid()
+}
+
+func trackICMPDestination(d tun.DirectRouteDestination, valid func() bool) tun.DirectRouteDestination {
+	if d == nil || valid == nil {
+		return d
+	}
+	return &trackedICMPDestination{d, valid}
+}
+
+func (h *ListenerHandler) prepareChitandaICMP(source, destination netip.Addr, routeContext tun.DirectRouteContext, timeout time.Duration) (tun.DirectRouteDestination, bool, func() bool, error) {
 	opener, ok := h.Tunnel.(chitandaICMPOpener)
 	if !ok {
-		return nil, false, nil
+		return nil, false, nil, nil
 	}
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	conn, useProxy, err := opener.OpenChitandaICMP(ctx, source, destination)
+	conn, useProxy, valid, err := opener.OpenChitandaICMP(ctx, source, destination)
 	if err != nil {
 		// sing-tun treats ordinary constructor errors as permission to produce
 		// a local fake Echo Reply. Drop instead, so a broken proxy is visible.
 		log.Warnln("[ICMP] %s --> %s Chitanda route failed: %v", source, destination, err)
-		return nil, true, tun.ErrDrop
+		return nil, true, nil, tun.ErrDrop
 	}
 	if !useProxy {
-		return nil, false, nil
+		return nil, false, valid, nil
 	}
 	d := &chitandaICMPDestination{conn: conn, source: source, target: destination, routeContext: routeContext, timeout: timeout}
 	go d.readReplies()
 	log.Debugln("[ICMP] %s --> %s using Chitanda", source, destination)
-	return d, true, nil
+	return trackICMPDestination(d, valid), true, valid, nil
 }
 
 var _ tun.DirectRouteDestination = (*chitandaICMPDestination)(nil)

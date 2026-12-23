@@ -133,16 +133,39 @@ def patch_tun_icmp_route(mihomo_dir):
         content = f.read()
     original = '\t\tlog.Infoln("[ICMP] %s %s --> %s using DIRECT", network, source, destination)'
     patched = (
-        '\t\tif action, handled, err := h.prepareChitandaICMP(source.Addr, destination.Addr, routeContext, timeout); handled {\n'
+        '\t\taction, handled, valid, err := h.prepareChitandaICMP(source.Addr, destination.Addr, routeContext, timeout)\n'
+        '\t\tif handled {\n'
         '\t\t\treturn action, err\n'
         '\t\t}\n' + original
     )
-    if content.count(patched) == 1:
+    direct = "\t\treturn directRouteDestination, nil"
+    tracked = "\t\treturn trackICMPDestination(directRouteDestination, valid), nil"
+    if content.count(patched) == 1 and content.count(tracked) == 1:
         return
-    if content.count(original) != 1:
+    if content.count(original) != 1 or content.count(direct) != 1 or "h.prepareChitandaICMP" in content:
         raise RuntimeError(f"unexpected Mihomo ICMP route in {prepare_go}")
     with open(prepare_go, "w", encoding="utf-8") as f:
-        f.write(content.replace(original, patched, 1))
+        f.write(content.replace(original, patched, 1).replace(direct, tracked, 1))
+
+
+def patch_tun_icmp_invalidation(mihomo_dir):
+    tunnel_go = os.path.join(mihomo_dir, "tunnel", "tunnel.go")
+    with open(tunnel_go, encoding="utf-8") as f:
+        content = f.read()
+    mode = "func SetMode(m TunnelMode) {\n\tmode = m\n}"
+    changes = [(mode, "func SetMode(m TunnelMode) {\n\tif mode != m {\n"
+                      "\t\tmode = m\n\t\ticmpRouteGeneration.Add(1)\n\t}\n}")]
+    for assignment in ("subRules = newSubRule", "providers = newProviders"):
+        end = "\n\tconfigMux.Unlock()"
+        changes.append((assignment + end, assignment + "\n\ticmpRouteGeneration.Add(1)" + end))
+    for before, after in changes:
+        if content.count(after) == 1:
+            continue
+        if content.count(before) != 1:
+            raise RuntimeError(f"unexpected Mihomo ICMP invalidation hook in {tunnel_go}: {before}")
+        content = content.replace(before, after, 1)
+    with open(tunnel_go, "w", encoding="utf-8") as f:
+        f.write(content)
 
 
 def patch_tun_icmp_rule_selection(mihomo_dir):
@@ -171,6 +194,7 @@ def inject_mihomo(mihomo_dir, chitanda_dir):
     patch_udp_compaction(mihomo_dir)
     patch_udp_tracker_batch_accounting(mihomo_dir)
     patch_tun_icmp_rule_selection(mihomo_dir)
+    patch_tun_icmp_invalidation(mihomo_dir)
     adapter_dir = os.path.join(mihomo_dir, "adapter", "outbound")
     constant_dir = os.path.join(mihomo_dir, "constant")
     
