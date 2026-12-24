@@ -13,6 +13,7 @@ on:
       - 'scripts/prepare-mihomo-quic.py'
       - 'scripts/patch_xnet.py'
       - 'scripts/release-provenance.py'
+      - 'scripts/record_mihomo_release.py'
       - 'scripts/test_*.py'
       - 'scripts/vendor-tests/**'
       - 'vendor/github.com/quic-go/quic-go/**'
@@ -303,13 +304,9 @@ jobs:
 
       - name: Update Mihomo version.txt in main branch
         if: steps.upstream_check.outputs.should_build == 'true'
-        run: |
-          mkdir -p releases/mihomo
-          echo "${{ steps.upstream_check.outputs.upstream_tag }}" > releases/mihomo/version.txt
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add releases/mihomo/version.txt
-          git diff --quiet && git diff --staged --quiet || (git commit -m "chore(release): update Mihomo latest version to ${{ steps.upstream_check.outputs.upstream_tag }}" && git push origin main)
+        env:
+          RELEASE_VERSION: ${{ steps.upstream_check.outputs.upstream_tag }}
+        run: python3 scripts/record_mihomo_release.py stable "$RELEASE_VERSION"
 
       - name: Trigger Downstream CMFA Build
         if: steps.upstream_check.outputs.should_build == 'true'
