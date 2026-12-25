@@ -226,3 +226,60 @@ func TestPlainUDPServerSessionSyncRTTAdaptation(t *testing.T) {
 		t.Fatalf("expected server round-2 HARQ NACK at 175ms, got %d", len(n2))
 	}
 }
+
+func TestPlainUDPServerSessionSyncReorderedLatestWins(t *testing.T) {
+	for _, order := range []string{"ordered", "reordered"} {
+		t.Run(order, func(t *testing.T) {
+			now := time.Now()
+			key := bytes.Repeat([]byte("r"), 32)
+			srv, err := NewPlainUDPCodecWithOptions(key, "demo", PlainUDPV3Options{
+				FECMode:   "auto",
+				HARQ:      true,
+				Calibrate: true,
+				Cipher:    "aes-256-gcm",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cli, err := plainudp.NewCodecAES256GCM(key, "demo")
+			if err != nil {
+				t.Fatal(err)
+			}
+			makeSync := func(limit int, win plainudp.DropWindow) []byte {
+				body := plainudp.EncodeSessionSyncFrame(plainudp.SessionSyncInfo{
+					MaxWire: limit,
+					Window:  win,
+					RTT:     100 * time.Millisecond,
+					Flags:   plainudp.SessionSyncFlagFEC | plainudp.SessionSyncFlagHARQ,
+				})
+				pkt, err := cli.EncodeFrame(plainudp.DirClientToServer, 1, body, now)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return pkt
+			}
+			first := makeSync(1452, plainudp.DropWindow{})
+			last := makeSync(1100, plainudp.DropWindow{Lo: 260, Hi: 480})
+			if order == "reordered" {
+				first, last = last, first
+			}
+			for _, pkt := range [][]byte{first, last} {
+				if _, handled, _, _, _, _, _, err := srv.HandleClientWireV3(pkt, now); err != nil || !handled {
+					t.Fatalf("HandleClientWireV3: err=%v handled=%v", err, handled)
+				}
+			}
+			wires, err := srv.EncodeServerPacketsForSession(1, "127.0.0.1:53", make([]byte, 1200), now)
+			if err != nil || len(wires) == 0 {
+				t.Fatalf("EncodeServerPacketsForSession: err=%v len=%d", err, len(wires))
+			}
+			for _, p := range wires {
+				if len(p) > 1100 {
+					t.Fatalf("order=%s: stale sync overwrote latest MaxWire=1100 (got wire=%d)", order, len(p))
+				}
+				if len(p) >= 260 && len(p) <= 480 {
+					t.Fatalf("order=%s: stale sync overwrote latest DropWindow [260..480] (got wire=%d)", order, len(p))
+				}
+			}
+		})
+	}
+}

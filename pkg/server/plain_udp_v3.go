@@ -47,6 +47,7 @@ type sessionWireMode struct {
 	hasPeerSizing atomic.Bool
 	sizingMu      sync.RWMutex
 	sizingCfg     plainudp.SizingConfig
+	lastSyncSeq   uint64
 	pendMu        sync.Mutex
 	replies       [][]byte
 	recovered     []recoveredDatagram
@@ -70,11 +71,16 @@ func (mode *sessionWireMode) sizingConfig(enc *sessionEncoder) plainudp.SizingCo
 	return cfg
 }
 
-func (mode *sessionWireMode) applySessionSync(info plainudp.SessionSyncInfo) {
+func (mode *sessionWireMode) applySessionSync(seq uint64, info plainudp.SessionSyncInfo) bool {
 	if mode == nil {
-		return
+		return false
 	}
 	mode.sizingMu.Lock()
+	if seq > 0 && seq <= mode.lastSyncSeq {
+		mode.sizingMu.Unlock()
+		return false
+	}
+	mode.lastSyncSeq = seq
 	if info.MaxWire >= 256 {
 		mw := info.MaxWire
 		if mw > 1472 {
@@ -101,6 +107,7 @@ func (mode *sessionWireMode) applySessionSync(info plainudp.SessionSyncInfo) {
 			mode.fecRecv.SetRTT(info.RTT)
 		}
 	}
+	return true
 }
 
 // A shared server codec serves many sessions. Its global sequence would
@@ -533,7 +540,21 @@ func (c *PlainUDPCodec) HandleClientWireV3(packet []byte, now time.Time) (
 	case plainudp.FrameSessionSync:
 		if mode != nil {
 			if info, ok := plainudp.ParseSessionSyncFrame(fr.Body); ok {
-				mode.applySessionSync(info)
+				if mode.applySessionSync(fr.Seq, info) {
+					if enc := mode.encoder.Load(); enc != nil {
+						ackBody := plainudp.EncodeSessionSyncFrame(info)
+						if rawAck, aerr := enc.codec.EncodeControlFrameShaped(plainudp.DirServerToClient, fr.SessionID, ackBody, now, mode.sizingConfig(enc)); aerr == nil {
+							if pendingReport != nil {
+								enqueueReply(pendingReport)
+							}
+							if enc.qs != nil {
+								pn := uint16(enc.qs.pn.Add(1))
+								rawAck = plainudp.WrapQUICShortHeader(nil, enc.qs.cid, pn, rawAck)
+							}
+							return rawAck, true, fr.SessionID, "", nil, fr.Timestamp, fr.Seq, nil
+						}
+					}
+				}
 			}
 		}
 		return pendingReport, true, fr.SessionID, "", nil, fr.Timestamp, fr.Seq, nil
