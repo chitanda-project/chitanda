@@ -31,7 +31,23 @@ Chitanda は、セルフホスト（自前運用）サーバー環境向けに�
 - 📖 **[詳細設定マニュアル・仕様書 (docs/CONFIGURATION.md)](docs/CONFIGURATION.md)**
 - ⚡ **[5大トランスポートモード仕様 (TRANSPORT_MODES.md)](TRANSPORT_MODES.md)**
 - 📁 **[設定例ディレクトリ (Examples)](examples/)**
-- 📦 **[GitHub 自動ビルドバイナリ (Releases)](https://github.com/violetaini/chitanda/releases)**
+- 📦 **[GitHub 自動ビルドバイナリ (Releases)](https://github.com/chitanda-project/chitanda/releases)**
+
+### 重大升级汇总（2026-12-25：Xray v26.12.22 + BBR + Wire v3 + 双栈自适应 + 原生 Tsubasa + SIMD/VAES）
+
+- **Xray-core 迁移至 `v26.12.22`**：适配 `core/creators.go`（替代已移除的 `main/distro/all` 与 `common.RegisterConfig`），`udpListener` 入队/出队/丢弃/关闭 drain 四路径预算计费严格一致，保留取消上下文与拨号路径。
+- **H3 / QUIC 默认启用 BBR 拥塞控制**：新增 `pkg/bbr` 与 `scripts/patch-bbr.go`（BBRv1 状态机 + BBRv2 式极端丢包保护，单轮丢包 ≥ 20% 时柔和收敛 `inflightHi`），Xray Core 与 Mihomo（Stable / Alpha）的 `vendor/github.com/quic-go/quic-go/` **均已默认启用 BBR**（初始化及路径迁移一致生效）；可通过环境变量 `CHITANDA_QUIC_CC=cubic` 或节点配置 `quic_cc: "cubic"` 应急回退。
+- **PlainUDP Wire v3 + 服务端双栈自适应**：
+  - 单端口同时兼容并按 `sessionID` 自动匹配回包格式：Wire v2（`XChaCha20-Poly1305`）、Wire v3（`AES-256-GCM / VAES`）、`QUIC Look`（两种密码均支持）以及 `CalibProbe` / `PathProbe` / `Frag` 控制帧，升级服务端零断连。
+  - **默认开启优化项**（Xray / Mihomo / 面板一致）：`quic_cc: "bbr"`、`fec_mode: "auto"`（无丢包 0 冗余自适应）、`harq: true`（按需选择性补包）、`calibrate: true`（Drop-Window 与 PMTU 自动校准）、`cipher: "aes-256-gcm"`（VAES 硬件加速，老 CPU 自动退 AES-NI）。
+  - **`quic_look` 默认关闭（按需开启）**：Chrome QUIC v1 Initial（X25519 + ML-KEM-768）+ Short-Header 伪装与 3× 防放大真实 HTTP/3 站点回落，仅在配置显式开启时启用。
+- **SIMD / VAES 硬件加速**：
+  - `internal/fec/`：SSSE3 / AVX2 / GFNI-256 / GFNI-512 / ARM64 NEON / EOR3 GF(256) 内核（Hygon C86-3G 实测 AVX2 **14.6 GB/s** vs 纯 Go 1.45 GB/s，约 **10.1×** 加速，0 allocs/op）。
+  - `internal/vaes/`：AVX-512 / AVX2 VAES + VPCLMULQDQ AES-256-GCM 硬件加速内核（自动检测 CPU 并回退 AES-NI）。
+- **Xray Core 原生集成 `tsubasa` 协议**：`Build Xray Core` 已内置 `third_party/tsubasa`、`proxy/tsubasa` 与 `infra/conf/tsubasa.go`（含多用户、QUIC Look、GF(256) FEC/HARQ 与多路径出站），并通过 `-race` 回归测试。*(注：上游 `MetaCubeX/mihomo` 暂未原生支持 `tsubasa`，目前 Mihomo 侧仅支持 Chitanda BBR/Wire v3/VAES。)*
+- **Mihomo 适配器同步 Wire v3 / VAES 配置项**：`integration/mihomo/chitanda.go` 已支持 `quic-cc`、`fec-mode`、`harq`、`calibrate`、`quic-look`、`look-name`、`cipher`、`udp-ports`。
+- **`3x-ui` 分支同步升级**：内置内核升至 `chitanda v26.12.22`（含 BBR 默认、Wire v3、SIMD/VAES 与原生 `tsubasa`），新增 Chitanda Wire v3/BBR 与 `tsubasa` 入站/出站可视化表单、多用户管理及 `tsubasa://` / JSON 订阅。
+- **CI 升级至 Node 24 兼容版本**：`checkout@v7`、`setup-go@v7`、`setup-python@v7`、`action-gh-release@v3`（`clobber` 已迁移至 `overwrite_files: true`）。
 
 ### RawStream 关闭与按需缓冲（2026-10-16 第三轮）
 
@@ -283,7 +299,7 @@ proxies:
     max-pool-size: 8
     udp: true
 
-  # モード 2: Stream 専用線高スループットモード (RawStream TCP + AES-128-GCM + 動的難読化) - 専用線推奨
+  # モード 2: Stream 専用線高スループットモード (RawStream TCP + AES-128-GCM + PlainUDP Wire v3/VAES) - 専用線推奨
   - name: "Chitanda-Stream-Tokyo"
     type: chitanda
     server: 203.0.113.88
@@ -291,9 +307,15 @@ proxies:
     psk: "your-32-byte-secure-pre-shared-key-here"
     transport: "stream"
     server-id: "tokyo-node-01"
+    # 以下为默认已启用项（如需覆盖可显式指定）：
+    # fec-mode: "auto"           # auto | on | off
+    # harq: true
+    # calibrate: true
+    # cipher: "aes-256-gcm"      # aes-256-gcm (VAES) | xchacha20-poly1305
+    # quic-look: false           # 按需开启（开启后配合 look-name）
     udp: true
 
-  # モード 3: H3 ネイティブ QUIC モード (HTTP/3 0-RTT + Head-of-Line ブロッキングなし)
+  # モード 3: H3 ネイティブ QUIC モード (HTTP/3 0-RTT + 默认 BBR + Head-of-Line ブロッキングなし)
   - name: "Chitanda-H3-Tokyo"
     type: chitanda
     server: jp.example.com
@@ -302,6 +324,7 @@ proxies:
     path: "/api/v1/sync"
     transport: "h3"
     sni: "jp.example.com"
+    # quic-cc: "bbr"             # bbr (默认) | cubic
     udp: true
 
   # モード 4: Auto インテリジェント自己治癒モード (H2 主線 + 障害時 H3 へフォールバック)
@@ -500,20 +523,20 @@ proxies:
 本リポジトリの GitHub Actions ワークフロー (`.github/workflows/upstream-sync-build.yml`) により、以下の処理が完全自動化されています：
 1. **自動監視**: `XTLS/Xray-core` および `MetaCubeX/mihomo` の最新リリースタグを毎日定期ポーリング。
 2. **動的インジェクション**: `scripts/inject-xray.py` および `scripts/inject-mihomo.py` を実行し、非侵襲的にアダプターをマウント。
-3. **マルチプラットフォーム自動リリース**: Windows / Linux / macOS の各 CPU アーキテクチャ向けバイナリを自動クロスコンパイルし、本リポジトリの [GitHub Releases](https://github.com/violetaini/chitanda/releases) に直接発行。
+3. **マルチプラットフォーム自動リリース**: Windows / Linux / macOS の各 CPU アーキテクチャ向けバイナリを自動クロスコンパイルし、本リポジトリの [GitHub Releases](https://github.com/chitanda-project/chitanda/releases) に直接発行。
 
 ---
 
-## 6. 3X-UI カスタム版ワンクリックデプロイ (3X-UI v2.3.11 with Chitanda Core)
+## 6. 3X-UI カスタム版ワンクリックデプロイ (3X-UI v2.3.11 with Chitanda Core v26.12.22 & Tsubasa)
 
-本プロジェクトの専用ブランチ [`3x-ui`](https://github.com/violetaini/chitanda/tree/3x-ui) では、カスタマイズ版の **3X-UI (v2.3.11)** コントロールパネルを提供しています。実績のある堅牢な v2.3.11 アーキテクチャをベースに、カーネルのダウンロード元および更新インターフェースをシームレスに Chitanda Xray-core へリダイレクトしています。
+本プロジェクトの専用ブランチ [`3x-ui`](https://github.com/chitanda-project/chitanda/tree/3x-ui) では、カスタマイズ版の **3X-UI (v2.3.11)** コントロールパネルを提供しています。実績のある堅牢な v2.3.11 アーキテクチャをベースに、カーネルのダウンロード元および更新インターフェースをシームレスに Chitanda Xray-core へリダイレクトしています。
 
 ### ワンクリックインストールコマンド
 
 Linux サーバー（Ubuntu / Debian / CentOS / AlmaLinux 等）にて root 権限で実行します：
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/violetaini/chitanda/3x-ui/install.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/chitanda-project/chitanda/3x-ui/install.sh)
 ```
 
 ### 主な機能と特徴
@@ -531,13 +554,13 @@ bash <(curl -fsSL https://raw.githubusercontent.com/violetaini/chitanda/3x-ui/in
 - **方式 1：Web 面板一键无缝切换（推荐）**
   1. 登录 3X-UI 面板网页后台；
   2. 进入 **面板设置 (Settings) $\rightarrow$ Xray 设置 / 版本控制**；
-  3. 版本下拉框已内置对接本仓库，选择最新版本（如 **`v26.3.27`**）点击 **切换版本**，面板全自动下载、解压、覆盖并热重启。
+  3. 版本下拉框已内置对接本仓库，选择最新版本（如 **`v26.12.22`**）点击 **切换版本**，面板全自动下载、解压、覆盖并热重启。
 
 - **方式 2：终端一键更新指令（不用进网页）**
   如果在终端操作，不能只执行 `rm`，而是需要一条龙“下载最新 Release $\rightarrow$ 解压覆盖 $\rightarrow$ 重启”：
 
   ```bash
-  curl -fsSL https://github.com/violetaini/chitanda/releases/download/v26.3.27/Xray-linux-64.zip -o /usr/local/x-ui/bin/Xray.zip && \
+  curl -fsSL https://github.com/chitanda-project/chitanda/releases/download/v26.12.22/Xray-linux-64.zip -o /usr/local/x-ui/bin/Xray.zip && \
   python3 -c "import zipfile, os; zipfile.ZipFile('/usr/local/x-ui/bin/Xray.zip').extract('xray', '/usr/local/x-ui/bin'); os.chmod('/usr/local/x-ui/bin/xray', 0o755); os.replace('/usr/local/x-ui/bin/xray', '/usr/local/x-ui/bin/xray-linux-amd64'); os.remove('/usr/local/x-ui/bin/Xray.zip')" && \
   x-ui restart
   ```
