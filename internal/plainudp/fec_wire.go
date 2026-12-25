@@ -13,11 +13,23 @@ import (
 // Wire format: [0x8A][4B observed][4B lost][1B maxBurst] (10 bytes).
 const FrameLossReport byte = 0x8A
 
+// FrameSessionSync announces Wire v3 session capabilities along with
+// client-calibrated downlink PMTU, DropWindow, and measured RTT.
+// Wire format: [0x8B][2B maxWire][2B winLo][2B winHi][2B rttMs][1B flags][1B reserved][optional pad]
+const FrameSessionSync byte = 0x8B
+
+const (
+	SessionSyncFlagFEC         uint8 = 1 << 0
+	SessionSyncFlagHARQ        uint8 = 1 << 1
+	SessionSyncFlagPolicySplit uint8 = 1 << 2
+)
+
 const (
 	fecDataHdrLen         = 9  // [0x85][4B genID][1B symIdx][1B genK][2B bodyLen]
 	fecRepairHdrLen       = 9  // [0x86][4B genID][1B repairIdx][1B genK][2B bodyLen]
 	harqNackHdrLen        = 6  // [0x87][4B genID][1B missingCount]
 	lossReportLen         = 10 // [0x8A][4B observed][4B lost][1B maxBurst]
+	sessionSyncLen        = 11 // [0x8B][2B maxWire][2B winLo][2B winHi][2B rttMs][1B flags][1B reserved]
 	defaultGenTTL         = 400 * time.Millisecond
 	minGenTTL             = 250 * time.Millisecond
 	maxGenTTL             = 1500 * time.Millisecond
@@ -127,6 +139,70 @@ func ParseLossReportFrame(body []byte) (observed, lost int, maxBurst int, ok boo
 	l := int(binary.BigEndian.Uint32(body[5:9]))
 	mb := int(body[9])
 	return obs, l, mb, true
+}
+
+// SessionSyncInfo carries Wire v3 capability, calibrated downlink sizing, and
+// measured RTT from client to server.
+type SessionSyncInfo struct {
+	MaxWire int
+	Window  DropWindow
+	RTT     time.Duration
+	Flags   uint8
+}
+
+func EncodeSessionSyncFrame(info SessionSyncInfo) []byte {
+	out := make([]byte, sessionSyncLen)
+	out[0] = FrameSessionSync
+	maxWire := info.MaxWire
+	if maxWire < 0 {
+		maxWire = 0
+	} else if maxWire > 65535 {
+		maxWire = 65535
+	}
+	winLo, winHi := 0, 0
+	if info.Window.Active() {
+		winLo = min(max(info.Window.Lo, 0), 65535)
+		winHi = min(max(info.Window.Hi, 0), 65535)
+	}
+	rttMs := 0
+	if info.RTT > 0 {
+		ms := int((info.RTT + time.Millisecond/2) / time.Millisecond)
+		if ms < 1 {
+			ms = 1
+		}
+		if ms > 65535 {
+			ms = 65535
+		}
+		rttMs = ms
+	}
+	binary.BigEndian.PutUint16(out[1:3], uint16(maxWire))
+	binary.BigEndian.PutUint16(out[3:5], uint16(winLo))
+	binary.BigEndian.PutUint16(out[5:7], uint16(winHi))
+	binary.BigEndian.PutUint16(out[7:9], uint16(rttMs))
+	out[9] = info.Flags
+	out[10] = 0
+	return out
+}
+
+func ParseSessionSyncFrame(body []byte) (SessionSyncInfo, bool) {
+	if len(body) < sessionSyncLen || body[0] != FrameSessionSync {
+		return SessionSyncInfo{}, false
+	}
+	maxWire := int(binary.BigEndian.Uint16(body[1:3]))
+	winLo := int(binary.BigEndian.Uint16(body[3:5]))
+	winHi := int(binary.BigEndian.Uint16(body[5:7]))
+	rttMs := int(binary.BigEndian.Uint16(body[7:9]))
+	flags := body[9]
+	var win DropWindow
+	if winHi >= winLo && winHi > 0 {
+		win = DropWindow{Lo: winLo, Hi: winHi}
+	}
+	return SessionSyncInfo{
+		MaxWire: maxWire,
+		Window:  win,
+		RTT:     time.Duration(rttMs) * time.Millisecond,
+		Flags:   flags,
+	}, true
 }
 
 // ---- Sender-side generation tracker (emits FEC + serves bounded HARQ) ----

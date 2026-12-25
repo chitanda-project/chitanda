@@ -344,3 +344,120 @@ func TestNewClientAutoFECCalibrateCompatWithLegacyV2Server(t *testing.T) {
 		}
 	}
 }
+
+func TestAutoFECFeedbackAfterCacheHitAcrossCiphers(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		cipher string
+		hit    bool
+	}{
+		{name: "aes256_uncached", cipher: "aes-256-gcm", hit: false},
+		{name: "aes256_cached", cipher: "aes-256-gcm", hit: true},
+		{name: "xchacha20_cached", cipher: "xchacha20-poly1305", hit: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			psk := bytes.Repeat([]byte("q"), 32)
+			srv, err := server.NewPlainUDPCodecWithOptions(psk, "node", server.PlainUDPV3Options{
+				FECMode:   "auto",
+				HARQ:      true,
+				Calibrate: true,
+				Cipher:    tc.cipher,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+
+			cache := newPlainUDPCalibCache(10 * time.Minute)
+			if tc.hit {
+				cache.PutWithRTT(conn.LocalAddr().String(), plainudp.CalibResult{MaxWire: 1340}, 80*time.Millisecond, time.Now())
+			}
+			pc, err := newPlainUDPConnWithOptions(context.Background(), conn.LocalAddr().String(), psk, "node", PlainUDPOptions{
+				FECMode:    "auto",
+				HARQ:       true,
+				Calibrate:  true,
+				CalibCache: cache,
+				Cipher:     tc.cipher,
+			}, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer pc.Close()
+
+			_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+			dst := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 53}
+			var buf [4096]byte
+			var count, dropped, losses int
+
+			process := func(i int) {
+				t.Helper()
+				for {
+					n, from, err := conn.ReadFromUDP(buf[:])
+					if err != nil {
+						t.Fatal(err)
+					}
+					now := time.Now()
+					frame, err := pc.codec.DecodeRawFrame(bytes.Clone(buf[:n]), plainudp.DirClientToServer, now)
+					if err != nil {
+						t.Fatal(err)
+					}
+					isData := frame.FrameType == 0 || frame.FrameType == plainudp.FramePaddedData || frame.FrameType == plainudp.FrameFECData
+					if isData && (i == 7 || i == 8) {
+						dropped++
+						return
+					}
+					reply, handled, sid, _, _, _, _, err := srv.HandleClientWireV3(buf[:n], now)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !handled {
+						count++
+					}
+					for _, r := range append([][]byte{reply}, srv.DrainSessionReplies(sid)...) {
+						if len(r) == 0 {
+							continue
+						}
+						fr, err := pc.codec.DecodeRawFrame(r, plainudp.DirServerToClient, now)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if fr.FrameType == plainudp.FrameLossReport {
+							_, lost, _, _ := plainudp.ParseLossReportFrame(fr.Body)
+							losses += lost
+						}
+						if _, err := conn.WriteToUDP(r, from); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if isData {
+						return
+					}
+				}
+			}
+
+			for i := 1; i <= 40; i++ {
+				time.Sleep(5 * time.Millisecond)
+				if _, err := pc.WriteTo(make([]byte, 120), dst); err != nil {
+					t.Fatal(err)
+				}
+				process(i)
+			}
+			if err := pc.SetReadDeadline(time.Now().Add(30 * time.Millisecond)); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := pc.ReadFrom(buf[:]); err == nil {
+				t.Fatal("unexpected application reply")
+			} else if nerr, ok := err.(net.Error); !ok || !nerr.Timeout() {
+				t.Fatal(err)
+			}
+			if count != 38 || dropped != 2 || losses != 2 || !pc.fecSend.Active() {
+				t.Fatalf("expected 38 delivered, 2 dropped, 2 reported losses, and active FEC; got count=%d dropped=%d losses=%d active=%v",
+					count, dropped, losses, pc.fecSend.Active())
+			}
+		})
+	}
+}

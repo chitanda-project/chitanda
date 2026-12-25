@@ -32,12 +32,13 @@ const defaultCalibCacheTTL = 10 * time.Minute
 
 type cachedCalibEntry struct {
 	res      plainudp.CalibResult
+	rtt      time.Duration
 	cachedAt time.Time
 }
 
-// plainUDPCalibCache shares calibrated PMTU and drop-window measurements across
-// Plain-UDP sessions belonging to the same Client so new sessions start with
-// calibrated sizing immediately (0-RTT) without repeating probe bursts.
+// plainUDPCalibCache shares calibrated PMTU, drop-window, and RTT measurements
+// across Plain-UDP sessions belonging to the same Client so new sessions start
+// with calibrated sizing immediately (0-RTT) without repeating probe bursts.
 type plainUDPCalibCache struct {
 	mu      sync.RWMutex
 	entries map[string]cachedCalibEntry
@@ -55,20 +56,29 @@ func newPlainUDPCalibCache(ttl time.Duration) *plainUDPCalibCache {
 }
 
 func (cc *plainUDPCalibCache) Get(addrKey string, now time.Time) (plainudp.CalibResult, bool) {
+	res, _, ok := cc.GetWithRTT(addrKey, now)
+	return res, ok
+}
+
+func (cc *plainUDPCalibCache) GetWithRTT(addrKey string, now time.Time) (plainudp.CalibResult, time.Duration, bool) {
 	if cc == nil || addrKey == "" {
-		return plainudp.CalibResult{}, false
+		return plainudp.CalibResult{}, 0, false
 	}
 	cc.mu.RLock()
 	e, ok := cc.entries[addrKey]
 	ttl := cc.ttl
 	cc.mu.RUnlock()
 	if !ok || e.res.MaxWire < 200 || now.Sub(e.cachedAt) > ttl {
-		return plainudp.CalibResult{}, false
+		return plainudp.CalibResult{}, 0, false
 	}
-	return e.res, true
+	return e.res, e.rtt, true
 }
 
 func (cc *plainUDPCalibCache) Put(addrKey string, res plainudp.CalibResult, now time.Time) {
+	cc.PutWithRTT(addrKey, res, 0, now)
+}
+
+func (cc *plainUDPCalibCache) PutWithRTT(addrKey string, res plainudp.CalibResult, rtt time.Duration, now time.Time) {
 	if cc == nil || addrKey == "" || res.MaxWire < 200 {
 		return
 	}
@@ -83,7 +93,7 @@ func (cc *plainUDPCalibCache) Put(addrKey string, res plainudp.CalibResult, now 
 			}
 		}
 	}
-	cc.entries[addrKey] = cachedCalibEntry{res: res, cachedAt: now}
+	cc.entries[addrKey] = cachedCalibEntry{res: res, rtt: rtt, cachedAt: now}
 	cc.mu.Unlock()
 }
 
@@ -124,13 +134,16 @@ type plainUDPConn struct {
 	pendingMu   sync.Mutex
 	pendingRead [][]byte
 
-	calibMu      sync.Mutex
-	calibWaiters map[uint32]chan struct{}
-	pongWaiters  map[uint32]chan struct{}
-	calibCache   *plainUDPCalibCache
-	calibRunMu   sync.Mutex
-	calibCancel  context.CancelFunc
-	calibRuns    atomic.Uint64
+	calibMu       sync.Mutex
+	calibWaiters  map[uint32]chan struct{}
+	pongWaiters   map[uint32]chan struct{}
+	calibCache    *plainUDPCalibCache
+	calibRunMu    sync.Mutex
+	calibCancel   context.CancelFunc
+	calibRuns     atomic.Uint64
+	lastRTTNs     atomic.Int64
+	lastSyncRTTNs atomic.Int64
+	lastSyncAtNs  atomic.Int64
 
 	closed    atomic.Bool
 	replayMu  sync.Mutex
@@ -222,12 +235,14 @@ func newPlainUDPConnWithOptions(
 
 	activePSK := psk
 	var routeCID [8]byte
+	var initialRTT time.Duration
 	if opts.QUICLook {
 		lookName := strings.TrimSpace(opts.LookName)
 		if lookName == "" {
 			lookName = "cloudflare.com"
 		}
-		offer, err := plainudp.BuildQUICLookInitial(psk, sessionID, lookName, time.Now())
+		hsStart := time.Now()
+		offer, err := plainudp.BuildQUICLookInitial(psk, sessionID, lookName, hsStart)
 		if err != nil {
 			_ = conn.Close()
 			return nil, err
@@ -244,6 +259,7 @@ func newPlainUDPConnWithOptions(
 			_ = conn.Close()
 			return nil, fmt.Errorf("quiclook handshake read: %w", err)
 		}
+		initialRTT = time.Since(hsStart)
 		hybridPSK, err := plainudp.CompleteQUICLookHandshake(psk, offer, respBuf[:rn])
 		if err != nil {
 			_ = conn.Close()
@@ -297,10 +313,12 @@ func newPlainUDPConnWithOptions(
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	sizingCfg := plainudp.SizingConfig{MaxWire: 1452, OuterOverhead: outerOverhead, Policy: plainudp.PolicyAuto}
 	needInitialCalib := opts.Calibrate
+	var cachedRTT time.Duration
 	if opts.Calibrate && opts.CalibCache != nil {
-		if cached, ok := opts.CalibCache.Get(srvAddr.String(), time.Now()); ok {
+		if cached, rtt, ok := opts.CalibCache.GetWithRTT(srvAddr.String(), time.Now()); ok {
 			sizingCfg.MaxWire = cached.MaxWire
 			sizingCfg.Window = cached.Window
+			cachedRTT = rtt
 			needInitialCalib = false
 		}
 	}
@@ -324,8 +342,20 @@ func newPlainUDPConnWithOptions(
 		bgCancel:     bgCancel,
 	}
 
+	if cachedRTT > 0 {
+		pc.updateRTT(cachedRTT, false)
+	}
+	if initialRTT > 0 {
+		pc.updateRTT(initialRTT, false)
+	}
+
 	if needInitialCalib {
 		pc.startCalibrationFor(srvAddr)
+	} else if pc.isWireV3Enabled() {
+		// Announce Wire v3 capabilities, cached PMTU/DropWindow, and RTT so the
+		// server activates v3 loss feedback and downlink sizing immediately at 0-RTT
+		// even when calibration probes are skipped on a cache hit.
+		pc.sendSessionSync(srvAddr, time.Now())
 	}
 	if fecSend != nil || fecRecv != nil {
 		go pc.runFECMaintenance(bgCtx)
@@ -378,15 +408,78 @@ func (c *plainUDPConn) sendWire(pkt []byte, dst *net.UDPAddr) error {
 	return err
 }
 
-func (c *plainUDPConn) updateRTT(rtt time.Duration) {
+func (c *plainUDPConn) isWireV3Enabled() bool {
+	return c.fecSend != nil ||
+		c.opts.Calibrate ||
+		c.opts.QUICLook ||
+		len(c.opts.UDPPorts) > 1 ||
+		strings.EqualFold(strings.TrimSpace(c.opts.Cipher), "aes-256-gcm")
+}
+
+func (c *plainUDPConn) sendSessionSync(dst *net.UDPAddr, now time.Time) {
+	if c == nil || c.closed.Load() || dst == nil || c.codec == nil {
+		return
+	}
+	c.sizingMu.RLock()
+	cfg := c.sizingCfg
+	c.sizingMu.RUnlock()
+
+	var flags uint8
+	if c.fecSend != nil || c.fecRecv != nil {
+		flags |= plainudp.SessionSyncFlagFEC
+	}
+	if c.opts.HARQ && (c.fecSend != nil || c.fecRecv != nil) {
+		flags |= plainudp.SessionSyncFlagHARQ
+	}
+	if cfg.Policy == plainudp.PolicySplit {
+		flags |= plainudp.SessionSyncFlagPolicySplit
+	}
+
+	rtt := time.Duration(c.lastRTTNs.Load())
+	frame := plainudp.EncodeSessionSyncFrame(plainudp.SessionSyncInfo{
+		MaxWire: cfg.MaxWire,
+		Window:  cfg.Window,
+		RTT:     rtt,
+		Flags:   flags,
+	})
+	pkt, err := c.codec.EncodeControlFrameShaped(plainudp.DirClientToServer, c.sessionID, frame, now, cfg)
+	if err != nil {
+		return
+	}
+	if err := c.sendWire(pkt, dst); err == nil {
+		c.lastSyncRTTNs.Store(int64(rtt))
+		c.lastSyncAtNs.Store(now.UnixNano())
+	}
+}
+
+func (c *plainUDPConn) updateRTT(rtt time.Duration, syncPeer bool) {
 	if rtt <= 0 {
 		return
 	}
+	prev := time.Duration(c.lastRTTNs.Load())
+	smoothed := rtt
+	if prev > 0 {
+		smoothed = (3*prev + rtt) / 4
+	}
+	c.lastRTTNs.Store(int64(smoothed))
 	if c.fecSend != nil {
 		c.fecSend.SetRTT(rtt)
 	}
 	if c.fecRecv != nil {
 		c.fecRecv.SetRTT(rtt)
+	}
+	if !syncPeer || !c.isWireV3Enabled() {
+		return
+	}
+	now := time.Now()
+	syncedRTT := time.Duration(c.lastSyncRTTNs.Load())
+	lastSyncAt := c.lastSyncAtNs.Load()
+	diff := smoothed - syncedRTT
+	if diff < 0 {
+		diff = -diff
+	}
+	if syncedRTT == 0 || (diff*5 >= syncedRTT && now.UnixNano()-lastSyncAt >= int64(2*time.Second)) {
+		c.sendSessionSync(c.currentServerAddr(), now)
 	}
 }
 
@@ -417,11 +510,15 @@ func (c *plainUDPConn) onPathMigrated(oldAddr, nextAddr *net.UDPAddr) {
 		c.calibCache.Invalidate(oldAddr.String())
 	}
 	if c.calibCache != nil {
-		if cached, ok := c.calibCache.Get(nextAddr.String(), time.Now()); ok {
+		if cached, cachedRTT, ok := c.calibCache.GetWithRTT(nextAddr.String(), time.Now()); ok {
 			c.sizingMu.Lock()
 			c.sizingCfg.MaxWire = cached.MaxWire
 			c.sizingCfg.Window = cached.Window
 			c.sizingMu.Unlock()
+			if cachedRTT > 0 {
+				c.updateRTT(cachedRTT, false)
+			}
+			c.sendSessionSync(nextAddr, time.Now())
 			return
 		}
 	}
@@ -436,6 +533,7 @@ func (c *plainUDPConn) runBackgroundCalibration(ctx context.Context, target *net
 	if c.opts.QUICLook {
 		outer = plainudp.QUICShortHeaderSize
 	}
+	var measuredRTT time.Duration
 	res, err := plainudp.RunCalibration(ctx, plainudp.CalibSettings{
 		MinWire:       128,
 		MaxWireCap:    1472,
@@ -463,15 +561,24 @@ func (c *plainUDPConn) runBackgroundCalibration(ctx context.Context, target *net
 		}
 		select {
 		case <-ch:
-			c.updateRTT(time.Since(sentAt))
+			sample := time.Since(sentAt)
+			if sample > 0 {
+				if measuredRTT == 0 {
+					measuredRTT = sample
+				} else {
+					measuredRTT = (3*measuredRTT + sample) / 4
+				}
+				c.updateRTT(sample, false)
+			}
 			return true, nil
 		case <-pctx.Done():
 			return false, pctx.Err()
 		}
 	})
 	if err == nil && res.MaxWire >= 200 {
+		now := time.Now()
 		if c.calibCache != nil {
-			c.calibCache.Put(target.String(), res, time.Now())
+			c.calibCache.PutWithRTT(target.String(), res, measuredRTT, now)
 		}
 		cur := c.currentServerAddr()
 		if cur != nil && cur.IP.Equal(target.IP) && cur.Port == target.Port {
@@ -479,6 +586,7 @@ func (c *plainUDPConn) runBackgroundCalibration(ctx context.Context, target *net
 			c.sizingCfg.MaxWire = res.MaxWire
 			c.sizingCfg.Window = res.Window
 			c.sizingMu.Unlock()
+			c.sendSessionSync(target, now)
 		}
 	}
 }
@@ -706,7 +814,7 @@ func (c *plainUDPConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 			if c.pathSel != nil {
 				if _, cSend, sRecv, pathID, ok := plainudp.ParsePathPong(fr.Body); ok {
 					if rtt := time.Duration(now.UnixNano() - cSend); rtt > 0 {
-						c.updateRTT(rtt)
+						c.updateRTT(rtt, true)
 					}
 					if migrated, next := c.pathSel.RecordProbePong(pathID, cSend, sRecv, now.UnixNano(), now); migrated && next.Addr != nil {
 						oldAddr := c.currentServerAddr()
