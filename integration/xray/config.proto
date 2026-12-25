@@ -23,6 +23,13 @@ message InboundConfig {
   string cert_file = 8;
   string key_file = 9;
   repeated User users = 10;
+  string quic_cc = 11;
+  string fec_mode = 12;
+  bool harq = 13;
+  bool calibrate = 14;
+  bool quic_look = 15;
+  string look_target = 16;
+  string cipher = 17;
 }
 
 message OutboundConfig {
@@ -39,5 +46,12 @@ message OutboundConfig {
   int32 scale_up_threshold = 11;
   int32 scale_down_idle = 12;
   int32 cooldown = 13;
+  string quic_cc = 14;
+  string fec_mode = 15;
+  bool harq = 16;
+  bool calibrate = 17;
+  bool quic_look = 18;
+  string look_name = 19;
+  string cipher = 20;
+  repeated int32 udp_ports = 21;
 }
-

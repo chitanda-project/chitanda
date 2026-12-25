@@ -192,11 +192,21 @@ def inject_xray(xray_dir, chitanda_dir):
     with open(os.path.join(proxy_dir, "h2_wire_contract_test.go"), "w", encoding="utf-8") as f:
         f.write(wire_source.replace("package client_test\n", "package chitanda_test\n", 1))
 
-    # 2. Copy chitanda.go -> infra/conf/chitanda.go
+    # 2. Copy chitanda.go / tsubasa.go -> infra/conf/
     src_conf_dir = os.path.join(chitanda_dir, "integration", "xray_conf")
     for fname in sorted(os.listdir(src_conf_dir)):
         if fname.endswith(".go"):
             shutil.copy2(os.path.join(src_conf_dir, fname), os.path.join(conf_dir, fname))
+
+    # 2b. Copy native Tsubasa adapter and tests into proxy/tsubasa/
+    src_tsubasa = os.path.join(chitanda_dir, "integration", "xray_tsubasa")
+    if os.path.isdir(src_tsubasa):
+        tsubasa_proxy_dir = os.path.join(xray_dir, "proxy", "tsubasa")
+        os.makedirs(tsubasa_proxy_dir, exist_ok=True)
+        for fname in sorted(os.listdir(src_tsubasa)):
+            if fname.endswith(".go") or fname.endswith(".proto"):
+                shutil.copy2(os.path.join(src_tsubasa, fname), os.path.join(tsubasa_proxy_dir, fname))
+                print(f"  [+] Copied {fname} -> proxy/tsubasa/")
 
     # 3. Patch infra/conf/xray.go
     xray_conf_go = os.path.join(conf_dir, "xray.go")
@@ -208,11 +218,15 @@ def inject_xray(xray_dir, chitanda_dir):
     tls_registration = '\tif chitandaConfig, ok := rawConfig.(*ChitandaInboundConfig); ok {\n\t\tchitandaConfig.InheritTLS(c.StreamSetting)\n\t}\n'
     content = replace_unique(content, tls_anchor, tls_registration + tls_anchor, "Chitanda TLS inheritance")
     inbound_anchor = '"vless":         func() interface{} { return new(VLessInboundConfig) },'
-    inbound_registration = '"chitanda":      func() interface{} { return new(ChitandaInboundConfig) },\n\t\t'
-    content = replace_unique(content, inbound_anchor, inbound_registration + inbound_anchor, "Chitanda inbound JSON")
     outbound_anchor = '"vless":       func() interface{} { return new(VLessOutboundConfig) },'
-    outbound_registration = '"chitanda":    func() interface{} { return new(ChitandaOutboundConfig) },\n\t\t'
-    content = replace_unique(content, outbound_anchor, outbound_registration + outbound_anchor, "Chitanda outbound JSON")
+    has_tsubasa = os.path.isdir(src_tsubasa)
+    inbound_reg = '"chitanda":      func() interface{} { return new(ChitandaInboundConfig) },\n\t\t'
+    outbound_reg = '"chitanda":    func() interface{} { return new(ChitandaOutboundConfig) },\n\t\t'
+    if has_tsubasa:
+        inbound_reg += '"tsubasa":       func() interface{} { return new(TsubasaInboundConfig) },\n\t\t'
+        outbound_reg += '"tsubasa":     func() interface{} { return new(TsubasaOutboundConfig) },\n\t\t'
+    content = replace_unique(content, inbound_anchor, inbound_reg + inbound_anchor, "Chitanda/Tsubasa inbound JSON")
+    content = replace_unique(content, outbound_anchor, outbound_reg + outbound_anchor, "Chitanda/Tsubasa outbound JSON")
     with open(xray_conf_go, "w", encoding="utf-8") as f:
         f.write(content)
     print(f"  [+] Verified {xray_conf_go} inbound/outbound JSON loaders")
@@ -224,17 +238,21 @@ def inject_xray(xray_dir, chitanda_dir):
     with open(creators_go, "r", encoding="utf-8") as f:
         content = f.read()
     import_anchor = '\t"github.com/xtls/xray-core/proxy/dns"'
-    import_line = '\t"github.com/xtls/xray-core/proxy/chitanda"\n'
-    content = replace_unique(content, import_anchor, import_line + import_anchor, "Chitanda proxy import")
+    import_reg = '\t"github.com/xtls/xray-core/proxy/chitanda"\n'
     inbound_creator_anchor = '\tserial.GetMessageType((*dokodemo.Config)(nil)):'
-    inbound_creator_line = '\tserial.GetMessageType((*chitanda.InboundConfig)(nil)):                   inboundCreator(chitanda.NewInboundHandler),\n'
-    content = replace_unique(content, inbound_creator_anchor, inbound_creator_line + inbound_creator_anchor, "Chitanda inbound creator")
+    inbound_creator_reg = '\tserial.GetMessageType((*chitanda.InboundConfig)(nil)):                   inboundCreator(chitanda.NewInboundHandler),\n'
     outbound_creator_anchor = '\tserial.GetMessageType((*dns.Config)(nil)):'
-    outbound_creator_line = '\tserial.GetMessageType((*chitanda.OutboundConfig)(nil)):                  outboundCreator(chitanda.NewOutboundHandler),\n'
-    content = replace_unique(content, outbound_creator_anchor, outbound_creator_line + outbound_creator_anchor, "Chitanda outbound creator")
+    outbound_creator_reg = '\tserial.GetMessageType((*chitanda.OutboundConfig)(nil)):                  outboundCreator(chitanda.NewOutboundHandler),\n'
+    if has_tsubasa:
+        import_reg += '\t"github.com/xtls/xray-core/proxy/tsubasa"\n'
+        inbound_creator_reg += '\tserial.GetMessageType((*tsubasa.InboundConfig)(nil)):                    inboundCreator(tsubasa.NewInboundHandler),\n'
+        outbound_creator_reg += '\tserial.GetMessageType((*tsubasa.OutboundConfig)(nil)):                   outboundCreator(tsubasa.NewOutboundHandler),\n'
+    content = replace_unique(content, import_anchor, import_reg + import_anchor, "Chitanda/Tsubasa proxy import")
+    content = replace_unique(content, inbound_creator_anchor, inbound_creator_reg + inbound_creator_anchor, "Chitanda/Tsubasa inbound creator")
+    content = replace_unique(content, outbound_creator_anchor, outbound_creator_reg + outbound_creator_anchor, "Chitanda/Tsubasa outbound creator")
     with open(creators_go, "w", encoding="utf-8") as f:
         f.write(content)
-    print(f"  [+] Verified {creators_go} Chitanda creator registration")
+    print(f"  [+] Verified {creators_go} Chitanda/Tsubasa creator registration")
 
     # 5. Patch go.mod
     go_mod = os.path.join(xray_dir, "go.mod")
@@ -251,6 +269,16 @@ def inject_xray(xray_dir, chitanda_dir):
         content += f"\nrequire (\n\t{requirement}\n\tgithub.com/quic-go/quic-go v0.61.0\n)\n"
     elif content.count(replacement) != 1 or content.count(requirement) != 1:
         raise RuntimeError("Incomplete or conflicting Chitanda go.mod integration")
+    tsubasa_dir = os.path.join(chitanda_dir, "third_party", "tsubasa")
+    if os.path.isdir(tsubasa_dir):
+        tsubasa_mod = 'github.com/AFK-in-RL/tsubasa'
+        abs_tsubasa = os.path.abspath(tsubasa_dir).replace('\\', '/')
+        t_replace = f"replace {tsubasa_mod} => {abs_tsubasa}"
+        t_require = f"{tsubasa_mod} v0.0.0"
+        if t_replace not in content and tsubasa_mod not in content:
+            content += f"\n{t_replace}\n\nrequire (\n\t{t_require}\n)\n"
+        elif content.count(t_replace) != 1 or content.count(t_require) != 1:
+            raise RuntimeError("Incomplete or conflicting Tsubasa go.mod integration")
     with open(go_mod, "w", encoding="utf-8") as f:
         f.write(content)
 
