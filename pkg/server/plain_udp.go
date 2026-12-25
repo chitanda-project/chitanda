@@ -706,12 +706,14 @@ func (s *PlainUDPServer) closeSessions() {
 // PlainUDPCodec wraps plainudp.Codec for external integrators (e.g. Xray).
 type PlainUDPCodec struct {
 	codec            *plainudp.Codec
+	altCodec         *plainudp.Codec
 	rawPSK           []byte
 	serverID         string
 	opts             PlainUDPV3Options
 	reasm            *plainudp.FragReassembler
 	quicMu           sync.RWMutex
 	quicSessions     map[[8]byte]*quicLookSession
+	sessionModes     sync.Map // uint64 sessionID -> *sessionWireMode
 	namespace        string
 	resourceIdentity string
 }
@@ -740,7 +742,7 @@ func (c *PlainUDPCodec) DecodeServerPacket(packet []byte, now time.Time) (sessio
 }
 
 func (c *PlainUDPCodec) EncodeServerPacket(sessionID uint64, targetAddr string, payload []byte, now time.Time) ([]byte, error) {
-	return c.codec.EncodePacket(nil, plainudp.DirServerToClient, sessionID, targetAddr, payload, now)
+	return c.EncodeServerPacketForSession(sessionID, targetAddr, payload, now)
 }
 
 func (c *PlainUDPCodec) EncodeClientPacket(sessionID uint64, targetAddr string, payload []byte, now time.Time) ([]byte, error) {
