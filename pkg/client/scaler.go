@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/violetaini/chitanda/internal/quicconfig"
 )
 
 var (
@@ -208,6 +210,7 @@ func (c *Client) AddCarrier(ctx context.Context, transport string) error {
 		mgr := newH3TransportManager(
 			c.cfg.Server, c.cfg.ServerName, c.rootURL, c.requestURL, c.cfg.Path, c.cfg.PSK, c.sessionCache, c.cfg.QUICInitialPacketSize, c.cfg.InsecureSkipVerify, c.cfg.ListenPacket, c.cfg.ResolveUDP, c.cfg.DialPacket,
 		)
+		quicconfig.ApplyCC(mgr.quicConfig, c.cfg.QUICCC)
 
 		// Verify physical connectivity and context cancellation
 		probeCtx, cancelProbe := context.WithTimeout(ctx, 3*time.Second)

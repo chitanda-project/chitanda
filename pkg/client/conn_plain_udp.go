@@ -18,13 +18,82 @@ import (
 // PlainUDPOptions configures optional Wire v3 features on a client Plain-UDP
 // connection. Zero values preserve exact Wire v2 behavior.
 type PlainUDPOptions struct {
-	FECMode   string // "", "auto", "on", "off"
-	HARQ      bool
-	Calibrate bool
-	QUICLook  bool
-	LookName  string
-	UDPPorts  []int
-	Cipher    string // "", "xchacha20-poly1305", "aes-256-gcm"
+	FECMode    string // "", "auto", "on", "off"
+	HARQ       bool
+	Calibrate  bool
+	CalibCache *plainUDPCalibCache // optional shared calibration cache across sessions
+	QUICLook   bool
+	LookName   string
+	UDPPorts   []int
+	Cipher     string // "", "xchacha20-poly1305", "aes-256-gcm"
+}
+
+const defaultCalibCacheTTL = 10 * time.Minute
+
+type cachedCalibEntry struct {
+	res      plainudp.CalibResult
+	cachedAt time.Time
+}
+
+// plainUDPCalibCache shares calibrated PMTU and drop-window measurements across
+// Plain-UDP sessions belonging to the same Client so new sessions start with
+// calibrated sizing immediately (0-RTT) without repeating probe bursts.
+type plainUDPCalibCache struct {
+	mu      sync.RWMutex
+	entries map[string]cachedCalibEntry
+	ttl     time.Duration
+}
+
+func newPlainUDPCalibCache(ttl time.Duration) *plainUDPCalibCache {
+	if ttl <= 0 {
+		ttl = defaultCalibCacheTTL
+	}
+	return &plainUDPCalibCache{
+		entries: make(map[string]cachedCalibEntry),
+		ttl:     ttl,
+	}
+}
+
+func (cc *plainUDPCalibCache) Get(addrKey string, now time.Time) (plainudp.CalibResult, bool) {
+	if cc == nil || addrKey == "" {
+		return plainudp.CalibResult{}, false
+	}
+	cc.mu.RLock()
+	e, ok := cc.entries[addrKey]
+	ttl := cc.ttl
+	cc.mu.RUnlock()
+	if !ok || e.res.MaxWire < 200 || now.Sub(e.cachedAt) > ttl {
+		return plainudp.CalibResult{}, false
+	}
+	return e.res, true
+}
+
+func (cc *plainUDPCalibCache) Put(addrKey string, res plainudp.CalibResult, now time.Time) {
+	if cc == nil || addrKey == "" || res.MaxWire < 200 {
+		return
+	}
+	cc.mu.Lock()
+	if cc.entries == nil {
+		cc.entries = make(map[string]cachedCalibEntry)
+	}
+	if len(cc.entries) >= 64 {
+		for k, e := range cc.entries {
+			if now.Sub(e.cachedAt) > cc.ttl {
+				delete(cc.entries, k)
+			}
+		}
+	}
+	cc.entries[addrKey] = cachedCalibEntry{res: res, cachedAt: now}
+	cc.mu.Unlock()
+}
+
+func (cc *plainUDPCalibCache) Invalidate(addrKey string) {
+	if cc == nil || addrKey == "" {
+		return
+	}
+	cc.mu.Lock()
+	delete(cc.entries, addrKey)
+	cc.mu.Unlock()
 }
 
 var udpReadPool = sync.Pool{
@@ -58,12 +127,17 @@ type plainUDPConn struct {
 	calibMu      sync.Mutex
 	calibWaiters map[uint32]chan struct{}
 	pongWaiters  map[uint32]chan struct{}
+	calibCache   *plainUDPCalibCache
+	calibRunMu   sync.Mutex
+	calibCancel  context.CancelFunc
+	calibRuns    atomic.Uint64
 
 	closed    atomic.Bool
 	replayMu  sync.Mutex
 	replay    plainudp.ResponseReplayWindow
 	owner     *Client
 	opening   *rawOpening
+	bgCtx     context.Context
 	bgCancel  context.CancelFunc
 	closeOnce sync.Once
 	closeErr  error
@@ -221,6 +295,15 @@ func newPlainUDPConnWithOptions(
 	}
 
 	bgCtx, bgCancel := context.WithCancel(context.Background())
+	sizingCfg := plainudp.SizingConfig{MaxWire: 1452, OuterOverhead: outerOverhead, Policy: plainudp.PolicyAuto}
+	needInitialCalib := opts.Calibrate
+	if opts.Calibrate && opts.CalibCache != nil {
+		if cached, ok := opts.CalibCache.Get(srvAddr.String(), time.Now()); ok {
+			sizingCfg.MaxWire = cached.MaxWire
+			sizingCfg.Window = cached.Window
+			needInitialCalib = false
+		}
+	}
 	pc := &plainUDPConn{
 		sessionID:    sessionID,
 		conn:         conn,
@@ -228,7 +311,7 @@ func newPlainUDPConnWithOptions(
 		codec:        codec,
 		opts:         opts,
 		routeCID:     routeCID,
-		sizingCfg:    plainudp.SizingConfig{MaxWire: 1452, OuterOverhead: outerOverhead, Policy: plainudp.PolicyAuto},
+		sizingCfg:    sizingCfg,
 		reasm:        plainudp.NewFragReassembler(2*time.Second, 256),
 		autoFEC:      autoFEC,
 		fecSend:      fecSend,
@@ -236,11 +319,13 @@ func newPlainUDPConnWithOptions(
 		pathSel:      pathSel,
 		calibWaiters: make(map[uint32]chan struct{}),
 		pongWaiters:  make(map[uint32]chan struct{}),
+		calibCache:   opts.CalibCache,
+		bgCtx:        bgCtx,
 		bgCancel:     bgCancel,
 	}
 
-	if opts.Calibrate {
-		go pc.runBackgroundCalibration(bgCtx)
+	if needInitialCalib {
+		pc.startCalibrationFor(srvAddr)
 	}
 	if fecSend != nil || fecRecv != nil {
 		go pc.runFECMaintenance(bgCtx)
@@ -293,7 +378,60 @@ func (c *plainUDPConn) sendWire(pkt []byte, dst *net.UDPAddr) error {
 	return err
 }
 
-func (c *plainUDPConn) runBackgroundCalibration(ctx context.Context) {
+func (c *plainUDPConn) updateRTT(rtt time.Duration) {
+	if rtt <= 0 {
+		return
+	}
+	if c.fecSend != nil {
+		c.fecSend.SetRTT(rtt)
+	}
+	if c.fecRecv != nil {
+		c.fecRecv.SetRTT(rtt)
+	}
+}
+
+func (c *plainUDPConn) startCalibrationFor(target *net.UDPAddr) {
+	if target == nil || c.bgCtx == nil {
+		return
+	}
+	targetCopy := &net.UDPAddr{IP: append(net.IP(nil), target.IP...), Port: target.Port, Zone: target.Zone}
+	c.calibRunMu.Lock()
+	if c.calibCancel != nil {
+		c.calibCancel()
+	}
+	ctx, cancel := context.WithCancel(c.bgCtx)
+	c.calibCancel = cancel
+	c.calibRunMu.Unlock()
+	c.calibRuns.Add(1)
+	go func() {
+		defer cancel()
+		c.runBackgroundCalibration(ctx, targetCopy)
+	}()
+}
+
+func (c *plainUDPConn) onPathMigrated(oldAddr, nextAddr *net.UDPAddr) {
+	if !c.opts.Calibrate || nextAddr == nil {
+		return
+	}
+	if c.calibCache != nil && oldAddr != nil && oldAddr.String() != nextAddr.String() {
+		c.calibCache.Invalidate(oldAddr.String())
+	}
+	if c.calibCache != nil {
+		if cached, ok := c.calibCache.Get(nextAddr.String(), time.Now()); ok {
+			c.sizingMu.Lock()
+			c.sizingCfg.MaxWire = cached.MaxWire
+			c.sizingCfg.Window = cached.Window
+			c.sizingMu.Unlock()
+			return
+		}
+	}
+	c.startCalibrationFor(nextAddr)
+}
+
+func (c *plainUDPConn) runBackgroundCalibration(ctx context.Context, target *net.UDPAddr) {
+	if target == nil {
+		target = c.currentServerAddr()
+	}
 	outer := 0
 	if c.opts.QUICLook {
 		outer = plainudp.QUICShortHeaderSize
@@ -315,25 +453,33 @@ func (c *plainUDPConn) runBackgroundCalibration(ctx context.Context) {
 			c.calibMu.Unlock()
 		}()
 
-		pkt, err := c.codec.EncodeCalibProbe(c.sessionID, probeID, wireLen, outer, time.Now())
+		sentAt := time.Now()
+		pkt, err := c.codec.EncodeCalibProbe(c.sessionID, probeID, wireLen, outer, sentAt)
 		if err != nil {
 			return false, err
 		}
-		if err := c.sendWire(pkt, c.currentServerAddr()); err != nil {
+		if err := c.sendWire(pkt, target); err != nil {
 			return false, err
 		}
 		select {
 		case <-ch:
+			c.updateRTT(time.Since(sentAt))
 			return true, nil
 		case <-pctx.Done():
 			return false, pctx.Err()
 		}
 	})
 	if err == nil && res.MaxWire >= 200 {
-		c.sizingMu.Lock()
-		c.sizingCfg.MaxWire = res.MaxWire
-		c.sizingCfg.Window = res.Window
-		c.sizingMu.Unlock()
+		if c.calibCache != nil {
+			c.calibCache.Put(target.String(), res, time.Now())
+		}
+		cur := c.currentServerAddr()
+		if cur != nil && cur.IP.Equal(target.IP) && cur.Port == target.Port {
+			c.sizingMu.Lock()
+			c.sizingCfg.MaxWire = res.MaxWire
+			c.sizingCfg.Window = res.Window
+			c.sizingMu.Unlock()
+		}
 	}
 }
 
@@ -374,10 +520,15 @@ func (c *plainUDPConn) runFECMaintenance(ctx context.Context) {
 			return
 		case now := <-ticker.C:
 			dst := c.currentServerAddr()
+			c.sizingMu.RLock()
+			cfg := c.sizingCfg
+			c.sizingMu.RUnlock()
 			if c.fecSend != nil {
 				for _, rf := range c.fecSend.FlushIdle(now, 12*time.Millisecond) {
-					if wire, err := c.codec.EncodeFrame(plainudp.DirClientToServer, c.sessionID, rf, now); err == nil {
-						_ = c.sendWire(wire, dst)
+					if wires, err := c.codec.EncodeFECFrameShaped(plainudp.DirClientToServer, c.sessionID, rf, now, cfg); err == nil {
+						for _, wire := range wires {
+							_ = c.sendWire(wire, dst)
+						}
 					}
 				}
 			}
@@ -392,21 +543,73 @@ func (c *plainUDPConn) runFECMaintenance(ctx context.Context) {
 	}
 }
 
+func (c *plainUDPConn) decodeDeliveredBody(body []byte, now time.Time) (string, []byte, bool) {
+	if len(body) > 0 && body[0] == plainudp.FrameFrag {
+		if c.reasm == nil {
+			c.reasm = plainudp.NewFragReassembler(2*time.Second, 256)
+		}
+		assembled, complete, rerr := c.reasm.Push(c.sessionID, body, now)
+		if rerr != nil || !complete {
+			return "", nil, false
+		}
+		body = assembled
+	}
+	targetAddrStr, payload, derr := plainudp.DecodeInnerBody(body)
+	if derr != nil {
+		return "", nil, false
+	}
+	return targetAddrStr, payload, true
+}
+
+func (c *plainUDPConn) handleFECFrame(body []byte, isRepair bool, now time.Time) (string, []byte, bool) {
+	if c.fecRecv == nil {
+		return "", nil, false
+	}
+	sym, serr := plainudp.ParseFECFrame(body)
+	if serr != nil {
+		return "", nil, false
+	}
+	deliveries, derr := c.fecRecv.PushSymbol(sym, isRepair, now)
+	if derr != nil || len(deliveries) == 0 {
+		return "", nil, false
+	}
+	var firstTarget string
+	var firstPayload []byte
+	hasFirst := false
+	for _, item := range deliveries {
+		if !hasFirst {
+			if tAddr, pLoad, ok := c.decodeDeliveredBody(item, now); ok {
+				firstTarget, firstPayload = tAddr, pLoad
+				hasFirst = true
+			}
+		} else {
+			c.pendingMu.Lock()
+			if len(c.pendingRead) < 128 {
+				c.pendingRead = append(c.pendingRead, item)
+			}
+			c.pendingMu.Unlock()
+		}
+	}
+	return firstTarget, firstPayload, hasFirst
+}
+
 func (c *plainUDPConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 	if c.closed.Load() {
 		return 0, nil, net.ErrClosed
 	}
 
-	c.pendingMu.Lock()
-	if len(c.pendingRead) > 0 {
+	for {
+		c.pendingMu.Lock()
+		if len(c.pendingRead) == 0 {
+			c.pendingMu.Unlock()
+			break
+		}
 		body := c.pendingRead[0]
 		c.pendingRead = c.pendingRead[1:]
 		c.pendingMu.Unlock()
-		if targetAddrStr, payload, derr := plainudp.DecodeInnerBody(body); derr == nil {
+		if targetAddrStr, payload, ok := c.decodeDeliveredBody(body, time.Now()); ok {
 			return copy(p, payload), parseUDPAddr(targetAddrStr), nil
 		}
-	} else {
-		c.pendingMu.Unlock()
 	}
 
 	bufPtr := udpReadPool.Get().(*[]byte)
@@ -468,47 +671,25 @@ func (c *plainUDPConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 		case plainudp.FrameHARQNack:
 			if c.fecSend != nil {
 				if genID, missing, ok := plainudp.ParseHARQNackFrame(fr.Body); ok {
+					c.sizingMu.RLock()
+					cfg := c.sizingCfg
+					c.sizingMu.RUnlock()
+					dst := c.currentServerAddr()
 					for _, rf := range c.fecSend.HandleHARQNack(genID, missing, now) {
-						if wire, werr := c.codec.EncodeFrame(plainudp.DirClientToServer, c.sessionID, rf, now); werr == nil {
-							_ = c.sendWire(wire, c.currentServerAddr())
+						if wires, werr := c.codec.EncodeFECFrameShaped(plainudp.DirClientToServer, c.sessionID, rf, now, cfg); werr == nil {
+							for _, wire := range wires {
+								_ = c.sendWire(wire, dst)
+							}
 						}
 					}
 				}
 			}
 			continue
 		case plainudp.FrameFECData, plainudp.FrameFECRepair:
-			if c.fecRecv == nil {
-				continue
+			if firstTarget, firstPayload, ok := c.handleFECFrame(fr.Body, fr.FrameType == plainudp.FrameFECRepair, now); ok {
+				return copy(p, firstPayload), parseUDPAddr(firstTarget), nil
 			}
-			sym, serr := plainudp.ParseFECFrame(fr.Body)
-			if serr != nil {
-				continue
-			}
-			deliveries, derr := c.fecRecv.PushSymbol(sym, fr.FrameType == plainudp.FrameFECRepair, now)
-			if derr != nil || len(deliveries) == 0 {
-				continue
-			}
-			var firstTarget string
-			var firstPayload []byte
-			hasFirst := false
-			for _, body := range deliveries {
-				if !hasFirst {
-					if tAddr, pLoad, ierr := plainudp.DecodeInnerBody(body); ierr == nil {
-						firstTarget, firstPayload = tAddr, pLoad
-						hasFirst = true
-					}
-				} else {
-					c.pendingMu.Lock()
-					if len(c.pendingRead) < 128 {
-						c.pendingRead = append(c.pendingRead, body)
-					}
-					c.pendingMu.Unlock()
-				}
-			}
-			if !hasFirst {
-				continue
-			}
-			return copy(p, firstPayload), parseUDPAddr(firstTarget), nil
+			continue
 		case plainudp.FrameCalibReply:
 			if pid, ok := plainudp.ParseCalibReply(fr.Body); ok {
 				c.calibMu.Lock()
@@ -524,8 +705,13 @@ func (c *plainUDPConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 		case plainudp.FramePathPong:
 			if c.pathSel != nil {
 				if _, cSend, sRecv, pathID, ok := plainudp.ParsePathPong(fr.Body); ok {
+					if rtt := time.Duration(now.UnixNano() - cSend); rtt > 0 {
+						c.updateRTT(rtt)
+					}
 					if migrated, next := c.pathSel.RecordProbePong(pathID, cSend, sRecv, now.UnixNano(), now); migrated && next.Addr != nil {
+						oldAddr := c.currentServerAddr()
 						c.setServerAddr(next.Addr)
+						c.onPathMigrated(oldAddr, next.Addr)
 					}
 				}
 			}
@@ -533,6 +719,12 @@ func (c *plainUDPConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 		case plainudp.FrameFrag:
 			assembled, complete, rerr := c.reasm.Push(fr.SessionID, fr.Body, now)
 			if rerr != nil || !complete {
+				continue
+			}
+			if len(assembled) > 0 && (assembled[0] == plainudp.FrameFECData || assembled[0] == plainudp.FrameFECRepair) {
+				if firstTarget, firstPayload, ok := c.handleFECFrame(assembled, assembled[0] == plainudp.FrameFECRepair, now); ok {
+					return copy(p, firstPayload), parseUDPAddr(firstTarget), nil
+				}
 				continue
 			}
 			targetAddrStr, payload, derr := plainudp.DecodeInnerBody(assembled)
@@ -563,23 +755,50 @@ func (c *plainUDPConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 	cfg := c.sizingCfg
 	c.sizingMu.RUnlock()
 
-	if c.fecSend != nil {
+	if c.fecSend != nil && c.fecSend.Active() {
 		inner, ierr := plainudp.EncodeInnerBody(address, p)
 		if ierr == nil {
-			if dataFrame, repairFrames, usedFEC := c.fecSend.WrapData(inner, now); usedFEC {
-				wire, werr := c.codec.EncodeFrame(plainudp.DirClientToServer, c.sessionID, dataFrame, now)
-				if werr != nil {
-					return 0, werr
-				}
-				if err := c.sendWire(wire, dst); err != nil {
-					return 0, err
-				}
-				for _, rf := range repairFrames {
-					if rw, rerr := c.codec.EncodeFrame(plainudp.DirClientToServer, c.sessionID, rf, now); rerr == nil {
-						_ = c.sendWire(rw, dst)
+			pieces, serr := c.codec.SplitInnerBodyForFEC(inner, cfg)
+			if serr == nil && len(pieces) > 0 {
+				usedAny := false
+				for idx, piece := range pieces {
+					dataFrame, repairFrames, usedFEC := c.fecSend.WrapData(piece, now)
+					if !usedFEC {
+						if idx == 0 {
+							break
+						}
+						wires, werr := c.codec.EncodeFECFrameShaped(plainudp.DirClientToServer, c.sessionID, piece, now, cfg)
+						if werr != nil {
+							return 0, werr
+						}
+						for _, wire := range wires {
+							if err := c.sendWire(wire, dst); err != nil {
+								return 0, err
+							}
+						}
+						continue
+					}
+					usedAny = true
+					wires, werr := c.codec.EncodeFECFrameShaped(plainudp.DirClientToServer, c.sessionID, dataFrame, now, cfg)
+					if werr != nil {
+						return 0, werr
+					}
+					for _, wire := range wires {
+						if err := c.sendWire(wire, dst); err != nil {
+							return 0, err
+						}
+					}
+					for _, rf := range repairFrames {
+						if rws, rerr := c.codec.EncodeFECFrameShaped(plainudp.DirClientToServer, c.sessionID, rf, now, cfg); rerr == nil {
+							for _, rw := range rws {
+								_ = c.sendWire(rw, dst)
+							}
+						}
 					}
 				}
-				return len(p), nil
+				if usedAny {
+					return len(p), nil
+				}
 			}
 		}
 	}

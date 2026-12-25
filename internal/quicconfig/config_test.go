@@ -32,3 +32,35 @@ func TestPerformanceAndEarlyDataSettings(t *testing.T) {
 		t.Fatal("QUIC qlog tracer is not configured on both perspectives")
 	}
 }
+
+func TestPerConnectionCongestionControlHelpers(t *testing.T) {
+	for _, cc := range []string{"", "bbr", "cubic", "CUBIC"} {
+		cli := ClientWithCC(DefaultInitialPacketSize, cc)
+		srv := ServerWithCC(DefaultInitialPacketSize, cc)
+		if cli == nil || srv == nil {
+			t.Fatalf("ClientWithCC/ServerWithCC(%q) returned nil", cc)
+		}
+		// When running against Chitanda's patched quic-go, verify config carries cc.
+		if getter, ok := any(cli).(interface{ CongestionControl() string }); ok {
+			want := cc
+			if want == "CUBIC" {
+				want = "cubic"
+			}
+			if got := getter.CongestionControl(); got != want {
+				t.Fatalf("client CongestionControl() = %q, want %q", got, want)
+			}
+			if cloned := cli.Clone(); any(cloned).(interface{ CongestionControl() string }).CongestionControl() != want {
+				t.Fatalf("cloned CongestionControl() lost %q", want)
+			}
+		}
+		if getter, ok := any(srv).(interface{ CongestionControl() string }); ok {
+			want := cc
+			if want == "CUBIC" {
+				want = "cubic"
+			}
+			if got := getter.CongestionControl(); got != want {
+				t.Fatalf("server CongestionControl() = %q, want %q", got, want)
+			}
+		}
+	}
+}

@@ -75,6 +75,8 @@ def prepare(mihomo_dir: Path, core_dir: Path) -> None:
         ("connection.go", "receivedPacketQueueClosed"),
         ("http3/state_tracking_stream.go", "DatagramReceiveStats"),
         ("http3/stream.go", "func (s *RequestStream) DatagramReceiveStats()"),
+        ("chitanda_cc.go", "func (c *Config) SetCongestionControl("),
+        ("internal/congestion/bbr_sender.go", "func NewSenderForCC("),
     ):
         if marker not in (source / relative).read_text(encoding="utf-8"):
             raise RuntimeError(f"missing deadline patch in {relative}")

@@ -70,7 +70,7 @@ func Run(config *Config, listenAddr, adminListenAddr, quicListenAddr string) err
 		if config.TicketKeyFile == "" {
 			return errors.New("ticket-key-file is required when quic-listen is enabled")
 		}
-		hs, err := newHTTP3Server(quicListenAddr, app, config.TicketKeyFile, config.CertFile, config.KeyFile, config.QuicInitialPacketSize, config.StrictSNI)
+		hs, err := newHTTP3Server(quicListenAddr, app, config.TicketKeyFile, config.CertFile, config.KeyFile, config.QuicInitialPacketSize, config.StrictSNI, config.QuicCC)
 		if err != nil {
 			return err
 		}

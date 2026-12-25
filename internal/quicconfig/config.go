@@ -1,6 +1,7 @@
 package quicconfig
 
 import (
+	"strings"
 	"time"
 
 	quic "github.com/quic-go/quic-go"
@@ -17,16 +18,46 @@ const (
 	MaxConnectionWindow      = 256 << 20
 )
 
+type congestionControlSetter interface {
+	SetCongestionControl(string)
+}
+
+// ApplyCC configures the per-connection QUIC congestion controller ("bbr" or
+// "cubic") when built with Chitanda's BBR-patched quic-go tree. On stock
+// quic-go it is a safe no-op so SDK builds and tests stay portable.
+func ApplyCC(config *quic.Config, cc string) {
+	if config == nil {
+		return
+	}
+	cc = strings.ToLower(strings.TrimSpace(cc))
+	if cc == "" {
+		return
+	}
+	if setter, ok := any(config).(congestionControlSetter); ok {
+		setter.SetCongestionControl(cc)
+	}
+}
+
 func Client(initialPacketSize uint16) *quic.Config {
+	return ClientWithCC(initialPacketSize, "")
+}
+
+func ClientWithCC(initialPacketSize uint16, cc string) *quic.Config {
 	config := base(initialPacketSize)
 	config.Tracer = h3qlog.DefaultConnectionTracer
+	ApplyCC(config, cc)
 	return config
 }
 
 func Server(initialPacketSize uint16) *quic.Config {
+	return ServerWithCC(initialPacketSize, "")
+}
+
+func ServerWithCC(initialPacketSize uint16, cc string) *quic.Config {
 	config := base(initialPacketSize)
 	config.Allow0RTT = true
 	config.Tracer = h3qlog.DefaultConnectionTracer
+	ApplyCC(config, cc)
 	return config
 }
 

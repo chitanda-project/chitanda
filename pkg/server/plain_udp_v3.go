@@ -133,6 +133,39 @@ func (c *PlainUDPCodec) encodeSessionFrame(sessionID uint64, mode *sessionWireMo
 	return raw, nil
 }
 
+func sessionSizingConfig(enc *sessionEncoder) plainudp.SizingConfig {
+	outer := 0
+	if enc != nil && enc.qs != nil {
+		outer = plainudp.QUICShortHeaderSize
+	}
+	return plainudp.SizingConfig{
+		MaxWire:       1452,
+		OuterOverhead: outer,
+		Policy:        plainudp.PolicyAuto,
+	}
+}
+
+func (c *PlainUDPCodec) encodeSessionFECFrame(sessionID uint64, mode *sessionWireMode, fecFrame []byte, now time.Time) ([][]byte, error) {
+	if mode == nil {
+		return nil, plainudp.ErrDecryptionFailed
+	}
+	enc := mode.encoder.Load()
+	if enc == nil {
+		return nil, plainudp.ErrDecryptionFailed
+	}
+	raws, err := enc.codec.EncodeFECFrameShaped(plainudp.DirServerToClient, sessionID, fecFrame, now, sessionSizingConfig(enc))
+	if err != nil {
+		return nil, err
+	}
+	if enc.qs != nil {
+		for i, raw := range raws {
+			pn := uint16(enc.qs.pn.Add(1))
+			raws[i] = plainudp.WrapQUICShortHeader(nil, enc.qs.cid, pn, raw)
+		}
+	}
+	return raws, nil
+}
+
 // DrainSessionReplies returns and clears queued extra wire replies (e.g. from
 // HARQ NACK rounds or loss reports) produced for sessionID.
 func (c *PlainUDPCodec) DrainSessionReplies(sessionID uint64) [][]byte {
@@ -189,8 +222,8 @@ func (c *PlainUDPCodec) FlushIdleFECForSession(sid uint64, now time.Time) [][]by
 	var pkts [][]byte
 	if mode.fecSend != nil {
 		for _, f := range mode.fecSend.FlushIdle(now, 12*time.Millisecond) {
-			if wire, err := c.encodeSessionFrame(sid, mode, f, now); err == nil {
-				pkts = append(pkts, wire)
+			if wires, err := c.encodeSessionFECFrame(sid, mode, f, now); err == nil {
+				pkts = append(pkts, wires...)
 			}
 		}
 	}
@@ -217,8 +250,8 @@ func (c *PlainUDPCodec) FlushIdleFEC(now time.Time) map[uint64][][]byte {
 		var pkts [][]byte
 		if mode.fecSend != nil {
 			for _, f := range mode.fecSend.FlushIdle(now, 12*time.Millisecond) {
-				if wire, err := c.encodeSessionFrame(sid, mode, f, now); err == nil {
-					pkts = append(pkts, wire)
+				if wires, err := c.encodeSessionFECFrame(sid, mode, f, now); err == nil {
+					pkts = append(pkts, wires...)
 				}
 			}
 		}
@@ -454,15 +487,17 @@ func (c *PlainUDPCodec) HandleClientWireV3(packet []byte, now time.Time) (
 			if genID, missing, ok := plainudp.ParseHARQNackFrame(fr.Body); ok {
 				repairs := mode.fecSend.HandleHARQNack(genID, missing, now)
 				var first []byte
-				for i, rf := range repairs {
-					wire, werr := c.encodeSessionFrame(fr.SessionID, mode, rf, now)
+				for _, rf := range repairs {
+					wires, werr := c.encodeSessionFECFrame(fr.SessionID, mode, rf, now)
 					if werr != nil {
 						continue
 					}
-					if i == 0 {
-						first = wire
-					} else {
-						enqueueReply(wire)
+					for _, wire := range wires {
+						if first == nil {
+							first = wire
+						} else {
+							enqueueReply(wire)
+						}
 					}
 				}
 				return first, true, fr.SessionID, "", nil, fr.Timestamp, fr.Seq, nil
@@ -471,43 +506,7 @@ func (c *PlainUDPCodec) HandleClientWireV3(packet []byte, now time.Time) (
 		return nil, true, fr.SessionID, "", nil, fr.Timestamp, fr.Seq, nil
 
 	case plainudp.FrameFECData, plainudp.FrameFECRepair:
-		isRepair := fr.FrameType == plainudp.FrameFECRepair
-		sym, serr := plainudp.ParseFECFrame(fr.Body)
-		if serr != nil {
-			return pendingReport, true, fr.SessionID, "", nil, fr.Timestamp, fr.Seq, serr
-		}
-		deliveries, derr := mode.fecRecv.PushSymbol(sym, isRepair, now)
-		if derr != nil || len(deliveries) == 0 {
-			return pendingReport, true, fr.SessionID, "", nil, fr.Timestamp, fr.Seq, nil
-		}
-		var firstTarget string
-		var firstPayload []byte
-		hasFirst := false
-		for _, body := range deliveries {
-			tAddr, pLoad, ierr := plainudp.DecodeInnerBody(body)
-			if ierr != nil {
-				continue
-			}
-			if !hasFirst {
-				firstTarget, firstPayload = tAddr, pLoad
-				hasFirst = true
-			} else {
-				mode.pendMu.Lock()
-				if len(mode.recovered) < 64 {
-					mode.recovered = append(mode.recovered, recoveredDatagram{
-						targetAddr: tAddr,
-						payload:    pLoad,
-						timestamp:  fr.Timestamp,
-						seq:        fr.Seq,
-					})
-				}
-				mode.pendMu.Unlock()
-			}
-		}
-		if !hasFirst {
-			return pendingReport, true, fr.SessionID, "", nil, fr.Timestamp, fr.Seq, nil
-		}
-		return pendingReport, false, fr.SessionID, firstTarget, firstPayload, fr.Timestamp, fr.Seq, nil
+		return c.handleFECFrameV3(fr, mode, pendingReport, fr.Body, fr.FrameType == plainudp.FrameFECRepair, now)
 
 	case plainudp.FrameFrag:
 		if c.reasm == nil {
@@ -516,6 +515,9 @@ func (c *PlainUDPCodec) HandleClientWireV3(packet []byte, now time.Time) (
 		assembled, complete, rerr := c.reasm.Push(fr.SessionID, fr.Body, now)
 		if rerr != nil || !complete {
 			return pendingReport, true, fr.SessionID, "", nil, fr.Timestamp, fr.Seq, rerr
+		}
+		if len(assembled) > 0 && (assembled[0] == plainudp.FrameFECData || assembled[0] == plainudp.FrameFECRepair) {
+			return c.handleFECFrameV3(fr, mode, pendingReport, assembled, assembled[0] == plainudp.FrameFECRepair, now)
 		}
 		tAddr, pLoad, ierr := plainudp.DecodeInnerBody(assembled)
 		if ierr != nil {
@@ -532,6 +534,71 @@ func (c *PlainUDPCodec) HandleClientWireV3(packet []byte, now time.Time) (
 	}
 }
 
+func (c *PlainUDPCodec) handleFECFrameV3(
+	fr *plainudp.DecodedFrame,
+	mode *sessionWireMode,
+	pendingReport []byte,
+	body []byte,
+	isRepair bool,
+	now time.Time,
+) (
+	reply []byte,
+	handled bool,
+	sessionID uint64,
+	targetAddr string,
+	payload []byte,
+	timestamp uint64,
+	seq uint64,
+	err error,
+) {
+	sym, serr := plainudp.ParseFECFrame(body)
+	if serr != nil {
+		return pendingReport, true, fr.SessionID, "", nil, fr.Timestamp, fr.Seq, serr
+	}
+	deliveries, derr := mode.fecRecv.PushSymbol(sym, isRepair, now)
+	if derr != nil || len(deliveries) == 0 {
+		return pendingReport, true, fr.SessionID, "", nil, fr.Timestamp, fr.Seq, nil
+	}
+	var firstTarget string
+	var firstPayload []byte
+	hasFirst := false
+	for _, item := range deliveries {
+		if len(item) > 0 && item[0] == plainudp.FrameFrag {
+			if c.reasm == nil {
+				c.reasm = plainudp.NewFragReassembler(2*time.Second, 512)
+			}
+			assembled, complete, rerr := c.reasm.Push(fr.SessionID, item, now)
+			if rerr != nil || !complete {
+				continue
+			}
+			item = assembled
+		}
+		tAddr, pLoad, ierr := plainudp.DecodeInnerBody(item)
+		if ierr != nil {
+			continue
+		}
+		if !hasFirst {
+			firstTarget, firstPayload = tAddr, pLoad
+			hasFirst = true
+		} else {
+			mode.pendMu.Lock()
+			if len(mode.recovered) < 64 {
+				mode.recovered = append(mode.recovered, recoveredDatagram{
+					targetAddr: tAddr,
+					payload:    pLoad,
+					timestamp:  fr.Timestamp,
+					seq:        fr.Seq,
+				})
+			}
+			mode.pendMu.Unlock()
+		}
+	}
+	if !hasFirst {
+		return pendingReport, true, fr.SessionID, "", nil, fr.Timestamp, fr.Seq, nil
+	}
+	return pendingReport, false, fr.SessionID, firstTarget, firstPayload, fr.Timestamp, fr.Seq, nil
+}
+
 // EncodeServerPacketsForSession encrypts a response (and any GF(256) repair
 // packets emitted when the generation seals under active auto-FEC) using the
 // exact cipher and QUIC-Look framing negotiated for sessionID.
@@ -539,20 +606,36 @@ func (c *PlainUDPCodec) EncodeServerPacketsForSession(sessionID uint64, targetAd
 	if v, ok := c.sessionModes.Load(sessionID); ok {
 		mode := v.(*sessionWireMode)
 		if enc := mode.encoder.Load(); enc != nil {
-			if mode.seenV3.Load() && mode.fecSend != nil {
+			if mode.seenV3.Load() && mode.fecSend != nil && mode.fecSend.Active() {
 				inner, err := plainudp.EncodeInnerBody(targetAddr, payload)
 				if err == nil {
-					if dataFrame, repairFrames, usedFEC := mode.fecSend.WrapData(inner, now); usedFEC {
-						pkts := make([][]byte, 0, 1+len(repairFrames))
-						if wire, werr := c.encodeSessionFrame(sessionID, mode, dataFrame, now); werr == nil {
-							pkts = append(pkts, wire)
-						}
-						for _, rf := range repairFrames {
-							if wire, werr := c.encodeSessionFrame(sessionID, mode, rf, now); werr == nil {
-								pkts = append(pkts, wire)
+					cfg := sessionSizingConfig(enc)
+					pieces, serr := enc.codec.SplitInnerBodyForFEC(inner, cfg)
+					if serr == nil && len(pieces) > 0 {
+						var pkts [][]byte
+						usedAny := false
+						for idx, piece := range pieces {
+							dataFrame, repairFrames, usedFEC := mode.fecSend.WrapData(piece, now)
+							if !usedFEC {
+								if idx == 0 {
+									break
+								}
+								if wires, werr := c.encodeSessionFECFrame(sessionID, mode, piece, now); werr == nil {
+									pkts = append(pkts, wires...)
+								}
+								continue
+							}
+							usedAny = true
+							if wires, werr := c.encodeSessionFECFrame(sessionID, mode, dataFrame, now); werr == nil {
+								pkts = append(pkts, wires...)
+							}
+							for _, rf := range repairFrames {
+								if wires, werr := c.encodeSessionFECFrame(sessionID, mode, rf, now); werr == nil {
+									pkts = append(pkts, wires...)
+								}
 							}
 						}
-						if len(pkts) > 0 {
+						if usedAny && len(pkts) > 0 {
 							return pkts, nil
 						}
 					}
