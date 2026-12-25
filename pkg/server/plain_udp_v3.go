@@ -32,15 +32,33 @@ type quicLookSession struct {
 	pn        atomic.Uint32
 }
 
+type sessionEncoder struct {
+	source *plainudp.Codec
+	codec  *plainudp.Codec
+	qs     *quicLookSession
+}
+
 type sessionWireMode struct {
-	codec     *plainudp.Codec
-	qs        *quicLookSession
+	sendSeq   atomic.Uint64
+	encoder   atomic.Pointer[sessionEncoder]
 	fecSend   *plainudp.FECSender
 	fecRecv   *plainudp.FECReceiver
 	seenV3    atomic.Bool
 	pendMu    sync.Mutex
 	replies   [][]byte
 	recovered []recoveredDatagram
+}
+
+// A shared server codec serves many sessions. Its global sequence would
+// make traffic for other clients look like loss on this session. Keep the
+// same counter across codec changes, including the first negotiated reply.
+func (mode *sessionWireMode) bindEncoder(codec *plainudp.Codec, qs *quicLookSession) *sessionEncoder {
+	if enc := mode.encoder.Load(); enc != nil && enc.source == codec && enc.qs == qs {
+		return enc
+	}
+	enc := &sessionEncoder{source: codec, codec: codec.WithSendSequence(&mode.sendSeq), qs: qs}
+	mode.encoder.Store(enc)
+	return enc
 }
 
 type recoveredDatagram struct {
@@ -76,12 +94,7 @@ func (c *PlainUDPCodec) harqEnabledFromOpts() bool {
 func (c *PlainUDPCodec) getOrCreateSessionMode(sessionID uint64, codec *plainudp.Codec, qs *quicLookSession) *sessionWireMode {
 	if v, ok := c.sessionModes.Load(sessionID); ok {
 		mode := v.(*sessionWireMode)
-		if codec != nil && mode.codec != codec {
-			mode.codec = codec
-		}
-		if qs != nil && mode.qs != qs {
-			mode.qs = qs
-		}
+		mode.bindEncoder(codec, qs)
 		return mode
 	}
 	harq := c.harqEnabledFromOpts()
@@ -90,26 +103,32 @@ func (c *PlainUDPCodec) getOrCreateSessionMode(sessionID uint64, codec *plainudp
 		EnableHARQ: harq,
 	})
 	mode := &sessionWireMode{
-		codec:   codec,
-		qs:      qs,
 		fecSend: plainudp.NewFECSender(ctrl),
 		fecRecv: plainudp.NewFECReceiver(harq),
 	}
-	actual, _ := c.sessionModes.LoadOrStore(sessionID, mode)
+	mode.bindEncoder(codec, qs)
+	actual, loaded := c.sessionModes.LoadOrStore(sessionID, mode)
+	if loaded {
+		actual.(*sessionWireMode).bindEncoder(codec, qs)
+	}
 	return actual.(*sessionWireMode)
 }
 
 func (c *PlainUDPCodec) encodeSessionFrame(sessionID uint64, mode *sessionWireMode, innerBody []byte, now time.Time) ([]byte, error) {
-	if mode == nil || mode.codec == nil {
+	if mode == nil {
 		return nil, plainudp.ErrDecryptionFailed
 	}
-	raw, err := mode.codec.EncodeFrame(plainudp.DirServerToClient, sessionID, innerBody, now)
+	enc := mode.encoder.Load()
+	if enc == nil {
+		return nil, plainudp.ErrDecryptionFailed
+	}
+	raw, err := enc.codec.EncodeFrame(plainudp.DirServerToClient, sessionID, innerBody, now)
 	if err != nil {
 		return nil, err
 	}
-	if mode.qs != nil {
-		pn := uint16(mode.qs.pn.Add(1))
-		return plainudp.WrapQUICShortHeader(nil, mode.qs.cid, pn, raw), nil
+	if enc.qs != nil {
+		pn := uint16(enc.qs.pn.Add(1))
+		return plainudp.WrapQUICShortHeader(nil, enc.qs.cid, pn, raw), nil
 	}
 	return raw, nil
 }
@@ -383,8 +402,8 @@ func (c *PlainUDPCodec) HandleClientWireV3(packet []byte, now time.Time) (
 
 	// Queue sequence-gap loss report for v3 peers (zero overhead for legacy v2).
 	var pendingReport []byte
-	if mode != nil && mode.seenV3.Load() && mode.fecRecv != nil && fr.FrameType != plainudp.FrameLossReport && fr.FrameType != plainudp.FrameHARQNack {
-		if rep := mode.fecRecv.ObserveSeq(fr.Seq, now); rep != nil {
+	if mode != nil && mode.seenV3.Load() && mode.fecRecv != nil {
+		if rep := mode.fecRecv.ObserveFrame(fr.Seq, fr.FrameType, now); rep != nil {
 			if wire, rerr := c.encodeSessionFrame(fr.SessionID, mode, rep, now); rerr == nil {
 				pendingReport = wire
 			}
@@ -406,7 +425,7 @@ func (c *PlainUDPCodec) HandleClientWireV3(packet []byte, now time.Time) (
 		if pendingReport != nil {
 			enqueueReply(pendingReport)
 		}
-		r, rerr := activeCodec.EncodeCalibReply(fr.SessionID, fr.Body, outerOverhead, now)
+		r, rerr := activeCodec.WithSendSequence(&mode.sendSeq).EncodeCalibReply(fr.SessionID, fr.Body, outerOverhead, now)
 		if rerr != nil {
 			return nil, true, fr.SessionID, "", nil, fr.Timestamp, fr.Seq, rerr
 		}
@@ -416,7 +435,7 @@ func (c *PlainUDPCodec) HandleClientWireV3(packet []byte, now time.Time) (
 		if pendingReport != nil {
 			enqueueReply(pendingReport)
 		}
-		r, rerr := activeCodec.EncodePathPong(fr.SessionID, fr.Body, now.UnixNano(), now)
+		r, rerr := activeCodec.WithSendSequence(&mode.sendSeq).EncodePathPong(fr.SessionID, fr.Body, now.UnixNano(), now)
 		if rerr != nil {
 			return nil, true, fr.SessionID, "", nil, fr.Timestamp, fr.Seq, rerr
 		}
@@ -519,7 +538,7 @@ func (c *PlainUDPCodec) HandleClientWireV3(packet []byte, now time.Time) (
 func (c *PlainUDPCodec) EncodeServerPacketsForSession(sessionID uint64, targetAddr string, payload []byte, now time.Time) ([][]byte, error) {
 	if v, ok := c.sessionModes.Load(sessionID); ok {
 		mode := v.(*sessionWireMode)
-		if mode != nil && mode.codec != nil {
+		if enc := mode.encoder.Load(); enc != nil {
 			if mode.seenV3.Load() && mode.fecSend != nil {
 				inner, err := plainudp.EncodeInnerBody(targetAddr, payload)
 				if err == nil {
@@ -539,13 +558,13 @@ func (c *PlainUDPCodec) EncodeServerPacketsForSession(sessionID uint64, targetAd
 					}
 				}
 			}
-			raw, err := mode.codec.EncodePacket(nil, plainudp.DirServerToClient, sessionID, targetAddr, payload, now)
+			raw, err := enc.codec.EncodePacket(nil, plainudp.DirServerToClient, sessionID, targetAddr, payload, now)
 			if err != nil {
 				return nil, err
 			}
-			if mode.qs != nil {
-				pn := uint16(mode.qs.pn.Add(1))
-				return [][]byte{plainudp.WrapQUICShortHeader(nil, mode.qs.cid, pn, raw)}, nil
+			if enc.qs != nil {
+				pn := uint16(enc.qs.pn.Add(1))
+				return [][]byte{plainudp.WrapQUICShortHeader(nil, enc.qs.cid, pn, raw)}, nil
 			}
 			return [][]byte{raw}, nil
 		}
@@ -588,4 +607,5 @@ func ActiveFECKernel() string {
 
 // wireV3CodecFields keeps PlainUDPCodec backward-compatible with NewPlainUDPCodec.
 type _ = sync.RWMutex
+
 var _ = context.Background

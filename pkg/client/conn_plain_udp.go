@@ -44,13 +44,13 @@ type plainUDPConn struct {
 	routeCID   [8]byte
 	quicPN     atomic.Uint32
 
-	sizingMu   sync.RWMutex
-	sizingCfg  plainudp.SizingConfig
-	reasm      *plainudp.FragReassembler
-	autoFEC    *plainudp.AutoFECController
-	fecSend    *plainudp.FECSender
-	fecRecv    *plainudp.FECReceiver
-	pathSel    *plainudp.PathSelector
+	sizingMu  sync.RWMutex
+	sizingCfg plainudp.SizingConfig
+	reasm     *plainudp.FragReassembler
+	autoFEC   *plainudp.AutoFECController
+	fecSend   *plainudp.FECSender
+	fecRecv   *plainudp.FECReceiver
+	pathSel   *plainudp.PathSelector
 
 	pendingMu   sync.Mutex
 	pendingRead [][]byte
@@ -449,8 +449,8 @@ func (c *plainUDPConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 		}
 
 		// Close the Auto-FEC feedback loop from authenticated server sequence gaps.
-		if c.fecRecv != nil && fr.FrameType != plainudp.FrameLossReport && fr.FrameType != plainudp.FrameHARQNack {
-			if rep := c.fecRecv.ObserveSeq(fr.Seq, now); rep != nil {
+		if c.fecRecv != nil {
+			if rep := c.fecRecv.ObserveFrame(fr.Seq, fr.FrameType, now); rep != nil {
 				if wire, rerr := c.codec.EncodeFrame(plainudp.DirClientToServer, c.sessionID, rep, now); rerr == nil {
 					_ = c.sendWire(wire, c.currentServerAddr())
 				}

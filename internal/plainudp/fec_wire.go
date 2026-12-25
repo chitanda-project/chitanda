@@ -401,21 +401,54 @@ type recvFECEntry struct {
 // recovered payloads with zero duplicates, emits bounded HARQ NACKs when a
 // generation stalls short of K, and tracks sequence-gap loss reports.
 type FECReceiver struct {
-	mu           sync.Mutex
-	gens         map[uint32]*recvFECEntry
-	order        []uint32
-	ttl          time.Duration
-	maxHeld      int
-	harqEnabled  bool
-	harqWait     time.Duration
+	mu          sync.Mutex
+	gens        map[uint32]*recvFECEntry
+	order       []uint32
+	ttl         time.Duration
+	maxHeld     int
+	harqEnabled bool
+	harqWait    time.Duration
 	// Sequence-gap telemetry
 	seqInit      bool
 	maxSeq       uint64
 	obsCount     int
 	lostCount    int
-	curBurst     int
-	maxBurst     int
+	gaps         []seqGap
+	frozenBurst  int
 	lastReportAt time.Time
+}
+
+// A gap is a half-open range of missing wire sequence numbers. Keep only
+// the most recent ranges repairable by late arrivals, even on a busy link.
+type seqGap struct{ start, end uint64 }
+
+const maxOpenGaps = 64
+
+func (r *FECReceiver) rememberGap(g seqGap) {
+	if g.start >= g.end {
+		return
+	}
+	if len(r.gaps) == maxOpenGaps {
+		first := r.gaps[0]
+		r.frozenBurst = max(r.frozenBurst, int(first.end-first.start))
+		r.gaps = append(r.gaps[:0], r.gaps[1:]...)
+	}
+	r.gaps = append(r.gaps, g)
+}
+
+// Late packets can only close their own hole in the current report.
+// Their slot was already included in obsCount when the gap was opened.
+func (r *FECReceiver) fillGap(seq uint64) {
+	for i, g := range r.gaps {
+		if seq < g.start || seq >= g.end {
+			continue
+		}
+		r.lostCount--
+		r.gaps = append(r.gaps[:i], r.gaps[i+1:]...)
+		r.rememberGap(seqGap{g.start, seq})
+		r.rememberGap(seqGap{seq + 1, g.end})
+		return
+	}
 }
 
 // NewFECReceiver builds a bounded receiver.
@@ -429,10 +462,15 @@ func NewFECReceiver(enableHARQ bool) *FECReceiver {
 	}
 }
 
-// ObserveSeq updates loss/burst telemetry from every authenticated packet seq.
-// When enough packets have been observed (or a burst loss occurred) and the
-// report cooldown elapsed, it returns a FrameLossReport body to send back.
+// ObserveSeq records a regular data packet.
 func (r *FECReceiver) ObserveSeq(seq uint64, now time.Time) (reportFrame []byte) {
+	return r.ObserveFrame(seq, 0, now)
+}
+
+// ObserveFrame accounts for every authenticated wire sequence, including
+// feedback. Feedback must never elicit another loss report: leave a due
+// report pending until the next non-feedback frame.
+func (r *FECReceiver) ObserveFrame(seq uint64, frameType byte, now time.Time) []byte {
 	if r == nil {
 		return nil
 	}
@@ -446,40 +484,39 @@ func (r *FECReceiver) ObserveSeq(seq uint64, now time.Time) (reportFrame []byte)
 		r.lastReportAt = now
 		return nil
 	}
-	if seq > r.maxSeq {
-		gap := int(seq - r.maxSeq - 1)
-		if gap > 0 && gap < 512 {
-			r.lostCount += gap
-			r.curBurst = gap
-			if gap > r.maxBurst {
-				r.maxBurst = gap
-			}
-		} else {
-			r.curBurst = 0
-		}
-		r.obsCount += gap + 1
-		r.maxSeq = seq
-	} else {
-		// Reordered arrival recovers one previously counted gap.
-		if r.lostCount > 0 {
-			r.lostCount--
-		}
-		r.obsCount++
+	if seq <= r.maxSeq {
+		r.fillGap(seq)
+		return nil
+	}
+	if gap := seq - r.maxSeq - 1; gap > 0 && gap < 512 {
+		r.rememberGap(seqGap{r.maxSeq + 1, seq})
+		r.lostCount += int(gap)
+		r.obsCount += int(gap)
+	}
+	r.obsCount++
+	r.maxSeq = seq
+	if frameType == FrameLossReport || frameType == FrameHARQNack {
+		return nil
 	}
 
 	elapsed := now.Sub(r.lastReportAt)
-	burstNow := r.maxBurst >= 2 && elapsed >= 80*time.Millisecond
 	periodic := r.obsCount >= 16 && elapsed >= 200*time.Millisecond
-	if !burstNow && !periodic {
+	if !periodic && (elapsed < 80*time.Millisecond || r.lostCount < 2) {
+		return nil
+	}
+	mb := r.frozenBurst
+	for _, g := range r.gaps {
+		mb = max(mb, int(g.end-g.start))
+	}
+	if !periodic && mb < 2 {
 		return nil
 	}
 	obs := r.obsCount
 	lost := r.lostCount
-	mb := r.maxBurst
 	r.obsCount = 0
 	r.lostCount = 0
-	r.curBurst = 0
-	r.maxBurst = 0
+	r.gaps = r.gaps[:0]
+	r.frozenBurst = 0
 	r.lastReportAt = now
 	if obs <= 0 {
 		return nil

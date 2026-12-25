@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -39,11 +40,23 @@ func (d *auditPacketDialer) ListenPacket(_ context.Context, _ string, _ string, 
 	return &d.pc, nil
 }
 
-type auditPacketSocket struct{ sent net.Addr }
+// Calibration probes and user packets can write to the same socket concurrently.
+type auditPacketSocket struct {
+	mu   sync.Mutex
+	sent []net.Addr
+}
+
+func (p *auditPacketSocket) destinations() []net.Addr {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]net.Addr(nil), p.sent...)
+}
 
 func (p *auditPacketSocket) ReadFrom([]byte) (int, net.Addr, error) { return 0, nil, net.ErrClosed }
 func (p *auditPacketSocket) WriteTo(b []byte, a net.Addr) (int, error) {
-	p.sent = a
+	p.mu.Lock()
+	p.sent = append(p.sent, a)
+	p.mu.Unlock()
 	return len(b), nil
 }
 func (*auditPacketSocket) Close() error                     { return nil }
@@ -72,8 +85,14 @@ func TestRegressionMihomoUDPResolvedPeer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d.route.String() != d.pc.sent.String() {
-		t.Errorf("dialer peer=%s, actual UDP destination=%s (DNS calls=%d)", d.route, d.pc.sent, r.calls)
+	sent := d.pc.destinations()
+	if len(sent) == 0 {
+		t.Fatal("no UDP packets written")
+	}
+	for _, dst := range sent {
+		if d.route.String() != dst.String() {
+			t.Errorf("dialer peer=%s, actual UDP destination=%s (DNS calls=%d)", d.route, dst, r.calls)
+		}
 	}
 }
 func TestRegressionMihomoRejectInvalidConfig(t *testing.T) {

@@ -48,8 +48,12 @@ func TestMihomoICMPPortZeroMapsToProtocolAddress(t *testing.T) {
 	if err != nil || n != len(request) {
 		t.Fatalf("ICMP WriteTo failed: n=%d err=%v", n, err)
 	}
-	if addr, ok := underlying.sent.(*client.ICMPAddr); !ok || !addr.IP.Equal(net.IPv4(8, 8, 8, 8)) {
-		t.Fatalf("expected ICMP address, got %T %v", underlying.sent, underlying.sent)
+	sent := underlying.destinations()
+	if len(sent) != 1 {
+		t.Fatalf("expected one ICMP write, got %d", len(sent))
+	}
+	if addr, ok := sent[0].(*client.ICMPAddr); !ok || !addr.IP.Equal(net.IPv4(8, 8, 8, 8)) {
+		t.Fatalf("expected ICMP address, got %T %v", sent[0], sent[0])
 	}
 	if _, err := conn.WriteTo([]byte("not icmp"), &net.UDPAddr{IP: net.IPv4(8, 8, 8, 8), Port: 0}); err == nil {
 		t.Fatal("invalid ICMP payload was accepted")
