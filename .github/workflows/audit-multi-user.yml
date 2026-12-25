@@ -1,8 +1,8 @@
-name: Audit multi-user on dev
+name: Audit multi-user
 
 on:
   push:
-    branches: [dev]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
