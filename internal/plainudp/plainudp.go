@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/violetaini/chitanda/internal/vaes"
 	"golang.org/x/crypto/chacha20poly1305"
 )
 
@@ -72,14 +73,22 @@ func DeriveDirectionalKeys(psk []byte) (c2sKey, s2cKey [32]byte) {
 	return c2sKey, s2cKey
 }
 
-// Codec provides bidirectional XChaCha20-Poly1305 AEAD encryption and decryption.
+// Codec provides bidirectional AEAD encryption and decryption.
+// Default NewCodec uses XChaCha20-Poly1305 (Wire v2 compatible).
+// NewCodecAES256GCM uses hardware-accelerated AES-256-GCM (Intel/AMD AVX-512/AVX2
+// VAES+VPCLMULQDQ when available, otherwise stdlib AES-NI / ARMv8 Crypto).
 type Codec struct {
-	c2sAEAD  cipher.AEAD
-	s2cAEAD  cipher.AEAD
-	sequence atomic.Uint64
+	c2sAEAD   cipher.AEAD
+	s2cAEAD   cipher.AEAD
+	nonceSize int
+	cipherTag string
+	sequence  atomic.Uint64
 }
 
-// NewCodec creates a persistent Codec instance holding initialized C2S and S2C AEAD ciphers.
+// ActiveCipher reports the AEAD implementation used by this codec.
+func (c *Codec) ActiveCipher() string { return c.cipherTag }
+
+// NewCodec creates a persistent Codec instance holding initialized C2S and S2C XChaCha20-Poly1305 AEAD ciphers.
 func NewCodec(psk []byte, serverIDs ...string) (*Codec, error) {
 	if len(serverIDs) > 1 {
 		return nil, errors.New("plainudp: multiple server IDs")
@@ -100,9 +109,62 @@ func NewCodec(psk []byte, serverIDs ...string) (*Codec, error) {
 		return nil, err
 	}
 	return &Codec{
-		c2sAEAD: c2sAEAD,
-		s2cAEAD: s2cAEAD,
+		c2sAEAD:   c2sAEAD,
+		s2cAEAD:   s2cAEAD,
+		nonceSize: HeaderSize,
+		cipherTag: "xchacha20-poly1305",
 	}, nil
+}
+
+// NewCodecAES256GCM creates a Wire v3 Codec backed by VAES-accelerated AES-256-GCM.
+// Uses a 12-byte random nonce placed in the 24-byte header slot (last 12 bytes
+// random mask) so header framing stays uniform with Wire v2.
+func NewCodecAES256GCM(psk []byte, serverIDs ...string) (*Codec, error) {
+	if len(serverIDs) > 1 {
+		return nil, errors.New("plainudp: multiple server IDs")
+	}
+	if len(serverIDs) == 1 && serverIDs[0] != "" {
+		mac := hmac.New(sha256.New, psk)
+		mac.Write([]byte("CHITANDA-PLAIN-UDP-SERVER-V3\x00"))
+		mac.Write([]byte(serverIDs[0]))
+		psk = mac.Sum(nil)
+	}
+	c2sKey, s2cKey := DeriveDirectionalKeys(psk)
+	c2sAEAD, err := vaes.NewGCM(c2sKey[:])
+	if err != nil {
+		return nil, err
+	}
+	s2cAEAD, err := vaes.NewGCM(s2cKey[:])
+	if err != nil {
+		return nil, err
+	}
+	tag := "aes-256-gcm-stdlib"
+	switch vaes.Width() {
+	case 512:
+		tag = "aes-256-gcm-vaes512"
+	case 256:
+		tag = "aes-256-gcm-vaes256"
+	}
+	return &Codec{
+		c2sAEAD:   c2sAEAD,
+		s2cAEAD:   s2cAEAD,
+		nonceSize: 12,
+		cipherTag: tag,
+	}, nil
+}
+
+func (c *Codec) sealNonce(nonceBuf *[HeaderSize]byte) []byte {
+	if c.nonceSize == 12 {
+		return nonceBuf[:12]
+	}
+	return nonceBuf[:]
+}
+
+func (c *Codec) openNonce(packet []byte) []byte {
+	if c.nonceSize == 12 {
+		return packet[:12]
+	}
+	return packet[:HeaderSize]
 }
 
 // EncodePacket encrypts sessionID, target address and payload into a plain-udp datagram.
@@ -149,7 +211,7 @@ func (c *Codec) EncodePacket(dst []byte, dir Direction, sessionID uint64, target
 		dst = make([]byte, 0, HeaderSize+len(plaintext)+aead.Overhead())
 	}
 	dst = append(dst, nonce[:]...)
-	dst = aead.Seal(dst, nonce[:], plaintext, ad[:])
+	dst = aead.Seal(dst, c.sealNonce(&nonce), plaintext, ad[:])
 
 	return dst, nil
 }
@@ -162,7 +224,7 @@ func (c *Codec) DecodePacket(packet []byte, expectedDir Direction, now time.Time
 		return 0, "", nil, 0, 0, ErrPacketTooShort
 	}
 
-	nonce := packet[:HeaderSize]
+	nonce := c.openNonce(packet)
 	ciphertextWithTag := packet[HeaderSize:]
 
 	ad := [1]byte{byte(expectedDir)}
@@ -198,7 +260,16 @@ func (c *Codec) DecodePacket(packet []byte, expectedDir Direction, now time.Time
 	seq = binary.BigEndian.Uint64(plaintext[8:16])
 	sessionID = binary.BigEndian.Uint64(plaintext[16:24])
 
-	targetAddr, rawPayload, err := decodeTargetAddress(plaintext[24:])
+	inner := plaintext[24:]
+	if len(inner) >= paddedFrameOverhead && inner[0] == FramePaddedData {
+		realLen := int(binary.BigEndian.Uint16(inner[1:3]))
+		if paddedFrameOverhead+realLen > len(inner) {
+			return sessionID, "", nil, timestamp, seq, ErrPacketTooShort
+		}
+		inner = inner[paddedFrameOverhead : paddedFrameOverhead+realLen]
+	}
+
+	targetAddr, rawPayload, err := decodeTargetAddress(inner)
 	if err != nil {
 		return sessionID, "", nil, timestamp, seq, err
 	}

@@ -62,6 +62,9 @@ type plainUDPSessionKey struct {
 type PlainUDPServer struct {
 	codec              *plainudp.Codec
 	codecs             []*plainudp.Codec
+	wrappedCodecs      []*PlainUDPCodec
+	v3Opts             PlainUDPV3Options
+	fallbackRelay      *plainudp.QUICLookFallbackRelay
 	conn               *net.UDPConn
 	sessions           sync.Map // plainUDPSessionKey -> *plainUDPSession
 	sessionCount       atomic.Int64
@@ -124,6 +127,7 @@ func (t *plainICMPTarget) Close() error {
 type plainUDPSession struct {
 	sessionID        uint64
 	codec            *plainudp.Codec
+	wrapped          *PlainUDPCodec
 	clientAddr       atomic.Pointer[net.UDPAddr]
 	targets          sync.Map // string(targetAddr) -> *net.UDPConn or *plainICMPTarget
 	targetCount      atomic.Int64
@@ -141,6 +145,7 @@ type plainUDPSession struct {
 type PlainUDPOptions struct {
 	ServerID string
 	Replays  *auth.ReplayCache
+	V3       PlainUDPV3Options
 }
 
 // NewPlainUDPServer creates a new plain-udp listener with a bounded worker pool and memory budget.
@@ -165,13 +170,15 @@ func NewPlainUDPServerWithUsers(conn *net.UDPConn, users []UserKey, options ...P
 		return nil, err
 	}
 	codecs := make([]*plainudp.Codec, 0, len(users))
+	wrappedCodecs := make([]*PlainUDPCodec, 0, len(users))
 	identities := make([]string, 0, len(users))
 	for _, user := range users {
-		codec, err := plainudp.NewCodec(user.PSK, option.ServerID)
+		wc, err := NewPlainUDPCodecWithOptions(user.PSK, option.ServerID, option.V3)
 		if err != nil {
 			return nil, err
 		}
-		codecs = append(codecs, codec)
+		codecs = append(codecs, wc.codec)
+		wrappedCodecs = append(wrappedCodecs, wc)
 		identities = append(identities, UDPResourceIdentity(user.PSK))
 	}
 	_ = conn.SetReadBuffer(8 << 20)
@@ -191,6 +198,8 @@ func NewPlainUDPServerWithUsers(conn *net.UDPConn, users []UserKey, options ...P
 		ctx: ctx, cancel: cancel, done: make(chan struct{}),
 		codec:              codecs[0],
 		codecs:             codecs,
+		wrappedCodecs:      wrappedCodecs,
+		v3Opts:             option.V3,
 		conn:               conn,
 		workers:            workers,
 		maxMemBudget:       DefaultUDPMemoryBudget,
@@ -306,14 +315,42 @@ func (s *PlainUDPServer) Serve(ctx context.Context) error {
 		var sessionID, seq, timestamp uint64
 		var targetAddr string
 		var payload []byte
-		if len(s.codecs) == 1 {
-			sessionID, targetAddr, payload, timestamp, seq, err = s.codecs[0].DecodePacket((*rawBufPtr)[:n], plainudp.DirClientToServer, now)
-		} else {
-			userIndex, sessionID, targetAddr, payload, timestamp, seq, err = plainudp.DecodePacketMulti(s.codecs, (*rawBufPtr)[:n], plainudp.DirClientToServer, now)
+		var handled bool
+		var reply []byte
+		matchedAny := false
+		for i, wc := range s.wrappedCodecs {
+			r, h, sID, tAddr, pLoad, ts, sNum, herr := wc.HandleClientWireV3((*rawBufPtr)[:n], now)
+			if herr == nil {
+				userIndex, reply, handled, sessionID, targetAddr, payload, timestamp, seq = i, r, h, sID, tAddr, pLoad, ts, sNum
+				matchedAny = true
+				break
+			}
 		}
-		if err != nil {
+		if !matchedAny {
+			// Unauthenticated QUIC Look probe -> transparent 3x anti-amp fallback to real HTTP/3 site!
+			if s.v3Opts.QUICLook && s.v3Opts.LookTarget != "" && plainudp.IsQUICLongHeader((*rawBufPtr)[:n]) {
+				if s.fallbackRelay == nil {
+					if fb, ferr := plainudp.NewQUICLookFallbackRelay(s.v3Opts.LookTarget, func(to *net.UDPAddr, data []byte) error {
+						_, werr := s.conn.WriteToUDP(data, to)
+						return werr
+					}); ferr == nil {
+						s.fallbackRelay = fb
+					}
+				}
+				if s.fallbackRelay != nil {
+					cp := append([]byte(nil), (*rawBufPtr)[:n]...)
+					_ = s.fallbackRelay.Forward(ctx, clientAddr, cp)
+				}
+			}
 			s.inFlightMem.Add(-cost)
-			continue // Drop invalid / tampered / expired / wrong direction packets
+			continue
+		}
+		if len(reply) > 0 {
+			_, _ = s.conn.WriteToUDP(reply, clientAddr)
+		}
+		if handled {
+			s.inFlightMem.Add(-cost)
+			continue
 		}
 
 		workerIdx := (sessionID ^ uint64(userIndex)) % uint64(len(s.workers))
@@ -359,7 +396,13 @@ func (s *PlainUDPServer) processTask(ctx context.Context, task udpTask) {
 		if s.maxSessions > 0 && s.sessionCount.Load() >= s.maxSessions {
 			return // Session limit reached, drop task
 		}
-		newSession := &plainUDPSession{sessionID: task.sessionID, codec: s.codecs[task.userIndex], guard: NewPersistentUDPReplayWindow(s.replays, s.namespaces[task.userIndex], task.sessionID)}
+		var wc *PlainUDPCodec
+		if task.userIndex < len(s.wrappedCodecs) && s.wrappedCodecs[task.userIndex] != nil {
+			wc = s.wrappedCodecs[task.userIndex]
+		} else {
+			wc = &PlainUDPCodec{codec: s.codecs[task.userIndex]}
+		}
+		newSession := &plainUDPSession{sessionID: task.sessionID, codec: s.codecs[task.userIndex], wrapped: wc, guard: NewPersistentUDPReplayWindow(s.replays, s.namespaces[task.userIndex], task.sessionID)}
 		if task.userIndex < len(s.resourceIdentities) {
 			newSession.resourceIdentity = s.resourceIdentities[task.userIndex]
 		}
@@ -537,7 +580,12 @@ func (s *PlainUDPServer) listenICMPUpstream(ctx context.Context, session *plainU
 		}
 
 		session.lastActive.Store(time.Now().Unix())
-		encrypted, err := session.codec.EncodePacket(nil, plainudp.DirServerToClient, session.sessionID, targetAddr, payload, time.Now())
+		var encrypted []byte
+		if session.wrapped != nil {
+			encrypted, err = session.wrapped.EncodeServerPacketForSession(session.sessionID, targetAddr, payload, time.Now())
+		} else {
+			encrypted, err = session.codec.EncodePacket(nil, plainudp.DirServerToClient, session.sessionID, targetAddr, payload, time.Now())
+		}
 		if err != nil {
 			continue
 		}
@@ -568,7 +616,12 @@ func (s *PlainUDPServer) listenUpstream(ctx context.Context, session *plainUDPSe
 		}
 
 		session.lastActive.Store(time.Now().Unix())
-		encrypted, err := session.codec.EncodePacket(nil, plainudp.DirServerToClient, session.sessionID, targetAddr, buf[:n], time.Now())
+		var encrypted []byte
+		if session.wrapped != nil {
+			encrypted, err = session.wrapped.EncodeServerPacketForSession(session.sessionID, targetAddr, buf[:n], time.Now())
+		} else {
+			encrypted, err = session.codec.EncodePacket(nil, plainudp.DirServerToClient, session.sessionID, targetAddr, buf[:n], time.Now())
+		}
 		if err != nil {
 			continue
 		}
@@ -653,6 +706,12 @@ func (s *PlainUDPServer) closeSessions() {
 // PlainUDPCodec wraps plainudp.Codec for external integrators (e.g. Xray).
 type PlainUDPCodec struct {
 	codec            *plainudp.Codec
+	rawPSK           []byte
+	serverID         string
+	opts             PlainUDPV3Options
+	reasm            *plainudp.FragReassembler
+	quicMu           sync.RWMutex
+	quicSessions     map[[8]byte]*quicLookSession
 	namespace        string
 	resourceIdentity string
 }

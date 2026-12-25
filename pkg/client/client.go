@@ -71,6 +71,16 @@ type Config struct {
 	ResolveUDP  func(ctx context.Context, network, addr string) (*net.UDPAddr, error)
 	Autoscaler  AutoscalerPlugin // optional dynamic auto-scaling plugin
 	MaxPoolSize int              // max allowed carriers under scaling (default 8, max 16)
+
+	// Optional Wire v3 / H3 BBR enhancements (zero values preserve exact Wire v2 behavior).
+	QUICCC    string // "bbr" (default) or "cubic"
+	FECMode   string // "", "auto" (default on v3), "on", "off"
+	HARQ      bool   // Enable bounded HARQ on-demand repairs when FEC active
+	Calibrate bool   // Enable runtime drop-window binary search & PMTU discovery
+	QUICLook  bool   // Wrap Plain-UDP in Chrome QUIC v1 Initial (X25519+ML-KEM-768) + Short-Header
+	LookName  string // SNI carried in QUIC Look Initial (e.g. "cloudflare.com")
+	UDPPorts  []int  // Candidate server UDP ports for multi-port OWD scoring & seamless migration
+	Cipher    string // "", "xchacha20-poly1305" (default), or "aes-256-gcm" (VAES accelerated)
 }
 
 // Client is the MyXray core client engine.
@@ -452,7 +462,15 @@ func (c *Client) ListenPacket(ctx context.Context) (net.PacketConn, error) {
 				opening.close()
 			}
 		}()
-		pconn, err := newPlainUDPConn(opening.ctx, c.cfg.Server, c.cfg.PSK, c.cfg.ServerID, c.cfg.ListenPacket, c.cfg.ResolveUDP, c.cfg.DialPacket)
+		pconn, err := newPlainUDPConnWithOptions(opening.ctx, c.cfg.Server, c.cfg.PSK, c.cfg.ServerID, PlainUDPOptions{
+			FECMode:   c.cfg.FECMode,
+			HARQ:      c.cfg.HARQ,
+			Calibrate: c.cfg.Calibrate,
+			QUICLook:  c.cfg.QUICLook,
+			LookName:  c.cfg.LookName,
+			UDPPorts:  c.cfg.UDPPorts,
+			Cipher:    c.cfg.Cipher,
+		}, c.cfg.ListenPacket, c.cfg.ResolveUDP, c.cfg.DialPacket)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()

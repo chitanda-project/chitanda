@@ -17,7 +17,7 @@ test "$quic_version" = 'v0.61.0' || {
     exit 1
 }
 case "$net_version" in
-    v0.56.0|v0.59.0|v0.61.0|v0.62.0) ;;
+    v0.56.0|v0.59.0|v0.61.0|v0.62.0|v0.65.0) ;;
     *)
         echo "unsupported x/net resolution: $net_version" >&2
         exit 1
@@ -40,6 +40,7 @@ git apply --include='vendor/github.com/quic-go/quic-go/*' "$core_dir/scripts/ven
 git apply --check "$core_dir/scripts/vendor-deadline.patch"
 git apply "$core_dir/scripts/vendor-deadline.patch"
 go run "$core_dir/scripts/patch-receive.go"
+go run "$core_dir/scripts/patch-bbr.go" "$core_dir"
 
 # The historical Xray workflow patched the global module cache. If that cache
 # is already patched, go mod vendor copies the complete H2 change. Otherwise
