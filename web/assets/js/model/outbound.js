@@ -668,6 +668,13 @@ class Outbound extends CommonClass {
             const poolSize = parseInt(url.searchParams.get('pool_size') || url.searchParams.get('pool-size') || '4');
             const autoScale = url.searchParams.get('auto_scale') === 'true' || url.searchParams.get('auto-scale') === 'true';
             const maxPoolSize = parseInt(url.searchParams.get('max_pool_size') || url.searchParams.get('max-pool-size') || '8');
+            const quicCc = url.searchParams.get('quic_cc') || url.searchParams.get('quic-cc') || 'bbr';
+            const fecMode = url.searchParams.get('fec_mode') || url.searchParams.get('fec-mode') || '';
+            const harq = url.searchParams.get('harq') === '1' || url.searchParams.get('harq') === 'true';
+            const calibrate = url.searchParams.get('calibrate') === '1' || url.searchParams.get('calibrate') === 'true';
+            const quicLook = url.searchParams.get('quic_look') === '1' || url.searchParams.get('quic_look') === 'true' || url.searchParams.get('quic-look') === '1';
+            const lookName = url.searchParams.get('look_name') || url.searchParams.get('look-name') || '';
+            const cipher = url.searchParams.get('cipher') || '';
             let remark = decodeURIComponent(url.hash ? url.hash.substring(1) : '');
             if (!remark) {
                 remark = 'out-chitanda-' + (url.port || '443');
@@ -682,7 +689,14 @@ class Outbound extends CommonClass {
                 poolSize,
                 allowInsecure,
                 autoScale,
-                maxPoolSize
+                maxPoolSize,
+                quicCc,
+                fecMode,
+                harq,
+                calibrate,
+                quicLook,
+                lookName,
+                cipher
             );
             return new Outbound(remark, Protocols.Chitanda, settings);
         } catch (e) {
@@ -1205,7 +1219,7 @@ Outbound.WireguardSettings.Peer = class extends CommonClass {
 };
 
 Outbound.ChitandaSettings = class extends CommonClass {
-    constructor(server='', server_name='', server_id='', psk='', path='/api/v1/sync', transport='h2', pool_size=4, allow_insecure=false, auto_scale=false, max_pool_size=8) {
+    constructor(server='', server_name='', server_id='', psk='', path='/api/v1/sync', transport='h2', pool_size=4, allow_insecure=false, auto_scale=false, max_pool_size=8, quic_cc='bbr', fec_mode='', harq=false, calibrate=false, quic_look=false, look_name='', cipher='') {
         super();
         this.server = server;
         this.server_name = server_name;
@@ -1217,6 +1231,13 @@ Outbound.ChitandaSettings = class extends CommonClass {
         this.allow_insecure = allow_insecure;
         this.auto_scale = auto_scale;
         this.max_pool_size = max_pool_size;
+        this.quic_cc = quic_cc || 'bbr';
+        this.fec_mode = fec_mode || '';
+        this.harq = !!harq;
+        this.calibrate = !!calibrate;
+        this.quic_look = !!quic_look;
+        this.look_name = look_name || '';
+        this.cipher = cipher || '';
     }
 
     static fromJson(json={}) {
@@ -1230,7 +1251,14 @@ Outbound.ChitandaSettings = class extends CommonClass {
             json.pool_size ?? json.poolSize ?? 4,
             json.allow_insecure ?? json.allowInsecure ?? false,
             json.auto_scale ?? json.autoScale ?? false,
-            json.max_pool_size ?? json.maxPoolSize ?? 8
+            json.max_pool_size ?? json.maxPoolSize ?? 8,
+            json.quic_cc ?? json.quicCc ?? 'bbr',
+            json.fec_mode ?? json.fec ?? '',
+            !!json.harq,
+            !!json.calibrate,
+            !!json.quic_look,
+            json.look_name ?? json.lookName ?? '',
+            json.cipher ?? ''
         );
     }
 
@@ -1246,6 +1274,13 @@ Outbound.ChitandaSettings = class extends CommonClass {
             allow_insecure: (this.transport !== 'stream' && this.transport !== 'h1') ? (this.allow_insecure ? true : undefined) : undefined,
             auto_scale: (this.transport !== 'stream' && this.transport !== 'h1') ? (this.auto_scale ? true : undefined) : undefined,
             max_pool_size: (this.transport !== 'stream' && this.transport !== 'h1' && this.auto_scale) ? (this.max_pool_size ? Number(this.max_pool_size) : undefined) : undefined,
+            quic_cc: this.quic_cc || 'bbr',
+            fec_mode: this.fec_mode || undefined,
+            harq: this.harq ? true : undefined,
+            calibrate: this.calibrate ? true : undefined,
+            quic_look: this.quic_look ? true : undefined,
+            look_name: (this.quic_look && this.look_name) ? this.look_name : undefined,
+            cipher: this.cipher || undefined,
         };
     }
 };

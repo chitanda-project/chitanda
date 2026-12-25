@@ -149,6 +149,9 @@ func (s *XrayService) GetXrayConfig() (*xray.Config, error) {
 						delete(settings, "replay_file")
 					}
 				}
+				if qcc, ok := settings["quic_cc"].(string); !ok || strings.TrimSpace(qcc) == "" {
+					settings["quic_cc"] = "bbr"
+				}
 			} else {
 				settings["clients"] = final_clients
 			}

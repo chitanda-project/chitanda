@@ -228,6 +228,34 @@ func (s *SubService) genChitandaLink(inbound *model.Inbound, email string) strin
 	if serverID != "" {
 		link += "&server-id=" + url.QueryEscape(serverID)
 	}
+	quicCC, _ := settings["quic_cc"].(string)
+	quicCC = strings.ToLower(strings.TrimSpace(quicCC))
+	if quicCC == "" {
+		quicCC = "bbr"
+	}
+	link += "&quic_cc=" + url.QueryEscape(quicCC)
+	fecMode, _ := settings["fec_mode"].(string)
+	if fecMode == "" {
+		fecMode, _ = settings["fec"].(string)
+	}
+	if fm := strings.ToLower(strings.TrimSpace(fecMode)); fm != "" {
+		link += "&fec_mode=" + url.QueryEscape(fm)
+	}
+	if harq, ok := settings["harq"].(bool); ok && harq {
+		link += "&harq=1"
+	}
+	if cal, ok := settings["calibrate"].(bool); ok && cal {
+		link += "&calibrate=1"
+	}
+	if ql, ok := settings["quic_look"].(bool); ok && ql {
+		link += "&quic_look=1"
+		if lt, ok := settings["look_target"].(string); ok && strings.TrimSpace(lt) != "" {
+			link += "&look_name=" + url.QueryEscape(strings.TrimSpace(lt))
+		}
+	}
+	if cipherName, ok := settings["cipher"].(string); ok && strings.TrimSpace(cipherName) != "" {
+		link += "&cipher=" + url.QueryEscape(strings.ToLower(strings.TrimSpace(cipherName)))
+	}
 	link += "#" + url.QueryEscape(remark)
 	return link
 }

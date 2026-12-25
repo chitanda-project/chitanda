@@ -27,7 +27,11 @@ case $1 in
 esac
 mkdir -p build/bin
 cd build/bin
-wget "https://github.com/XTLS/Xray-core/releases/download/v1.8.23/Xray-linux-${ARCH}.zip"
+if [ "$FNAME" = "amd64" ] || [ "$FNAME" = "arm64" ]; then
+    wget -O "Xray-linux-${ARCH}.zip" "https://github.com/chitanda-project/chitanda/releases/download/v26.12.22/Xray-linux-${ARCH}.zip" || wget -O "Xray-linux-${ARCH}.zip" "https://github.com/violetaini/chitanda/releases/download/v26.12.22/Xray-linux-${ARCH}.zip"
+else
+    wget "https://github.com/XTLS/Xray-core/releases/download/v26.12.22/Xray-linux-${ARCH}.zip"
+fi
 unzip "Xray-linux-${ARCH}.zip"
 rm -f "Xray-linux-${ARCH}.zip" geoip.dat geosite.dat
 mv xray "xray-linux-${FNAME}"

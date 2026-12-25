@@ -207,6 +207,37 @@
             <a-alert message="纯 IP 直连免证书模式：内层采用 ChaCha20-Poly1305 AEAD 加密，无需配置 SSL 证书与 SNI。" type="info" show-icon />
           </a-form-item>
         </template>
+        <a-divider style="margin: 12px 0;">BBR 与 Wire v3 增强</a-divider>
+        <a-form-item label="H3 拥塞控制 (quic_cc)">
+          <a-select v-model="outbound.settings.quic_cc" :dropdown-class-name="themeSwitcher.currentTheme">
+            <a-select-option value="bbr">bbr (默认推荐 · 抗丢包)</a-select-option>
+            <a-select-option value="cubic">cubic (经典回退)</a-select-option>
+          </a-select>
+        </a-form-item>
+        <a-form-item label="智能 FEC (fec_mode)">
+          <a-select v-model="outbound.settings.fec_mode" :dropdown-class-name="themeSwitcher.currentTheme">
+            <a-select-option value="">关闭 (兼容 Wire v2)</a-select-option>
+            <a-select-option value="auto">auto (无丢包 0 冗余自适应)</a-select-option>
+            <a-select-option value="on">on (常驻 SIMD GF(256))</a-select-option>
+            <a-select-option value="off">off</a-select-option>
+          </a-select>
+        </a-form-item>
+        <a-form-item label="UDP 加密套件 (cipher)">
+          <a-select v-model="outbound.settings.cipher" :dropdown-class-name="themeSwitcher.currentTheme">
+            <a-select-option value="">XChaCha20-Poly1305 (默认)</a-select-option>
+            <a-select-option value="aes-256-gcm">AES-256-GCM (VAES 硬件加速)</a-select-option>
+          </a-select>
+        </a-form-item>
+        <a-form-item label="HARQ 补包 / 校准 / 伪装">
+          <a-space size="large">
+            <span><a-switch v-model="outbound.settings.harq" size="small"></a-switch> HARQ</span>
+            <span><a-switch v-model="outbound.settings.calibrate" size="small"></a-switch> Drop-Window 校准</span>
+            <span><a-switch v-model="outbound.settings.quic_look" size="small"></a-switch> QUIC Look</span>
+          </a-space>
+        </a-form-item>
+        <a-form-item v-if="outbound.settings.quic_look" label="QUIC Look SNI (look_name)">
+          <a-input v-model.trim="outbound.settings.look_name" placeholder="如 cloudflare.com"></a-input>
+        </a-form-item>
       </template>
 
       <!-- Address + Port -->

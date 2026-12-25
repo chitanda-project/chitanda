@@ -1843,11 +1843,21 @@ class Inbound extends XrayCommonClass {
         const path = (transport !== 'stream') ? encodeURIComponent((this.settings && this.settings.path) || '/api/v1/sync') : '';
         const sni = (this.stream && this.stream.isTls) ? encodeURIComponent(this.stream.tls.serverName || address) : '';
         const serverId = (this.settings && this.settings.server_id) ? `&server-id=${encodeURIComponent(this.settings.server_id)}` : '';
+        const quicCc = (this.settings && this.settings.quic_cc) ? this.settings.quic_cc : 'bbr';
         const name = encodeURIComponent(remark || 'Chitanda');
         let link = `chitanda://${psk}@${address}:${port}?transport=${transport}`;
         if (path) link += `&path=${path}`;
         if (sni) link += `&sni=${sni}`;
-        link += `${serverId}#${name}`;
+        link += `${serverId}&quic_cc=${encodeURIComponent(quicCc)}`;
+        if (this.settings && this.settings.fec_mode) link += `&fec_mode=${encodeURIComponent(this.settings.fec_mode)}`;
+        if (this.settings && this.settings.harq) link += '&harq=1';
+        if (this.settings && this.settings.calibrate) link += '&calibrate=1';
+        if (this.settings && this.settings.quic_look) {
+            link += '&quic_look=1';
+            if (this.settings.look_target) link += `&look_name=${encodeURIComponent(this.settings.look_target)}`;
+        }
+        if (this.settings && this.settings.cipher) link += `&cipher=${encodeURIComponent(this.settings.cipher)}`;
+        link += `#${name}`;
         return link;
     }
 
@@ -2009,7 +2019,14 @@ Inbound.ChitandaSettings = class extends Inbound.Settings {
                 strict_sni='',
                 fallback='default',
                 server_id='',
-                replay_file='') {
+                replay_file='',
+                quic_cc='bbr',
+                fec_mode='',
+                harq=false,
+                calibrate=false,
+                quic_look=false,
+                look_target='',
+                cipher='') {
         super(protocol);
         this.chitandas = chitandas;
         this.psk = psk || (this.chitandas && this.chitandas[0] ? this.chitandas[0].password : RandomUtil.randomSeq(32));
@@ -2019,6 +2036,13 @@ Inbound.ChitandaSettings = class extends Inbound.Settings {
         this.fallback = fallback;
         this.server_id = server_id;
         this.replay_file = replay_file;
+        this.quic_cc = quic_cc || 'bbr';
+        this.fec_mode = fec_mode || '';
+        this.harq = !!harq;
+        this.calibrate = !!calibrate;
+        this.quic_look = !!quic_look;
+        this.look_target = look_target || '';
+        this.cipher = cipher || '';
     }
 
     indexOfClientById(id) {
@@ -2061,6 +2085,13 @@ Inbound.ChitandaSettings = class extends Inbound.Settings {
             json.fallback || 'default',
             json.server_id || '',
             json.replay_file || '',
+            json.quic_cc || 'bbr',
+            json.fec_mode || json.fec || '',
+            !!json.harq,
+            !!json.calibrate,
+            !!json.quic_look,
+            json.look_target || '',
+            json.cipher || '',
         );
     }
 
@@ -2073,9 +2104,28 @@ Inbound.ChitandaSettings = class extends Inbound.Settings {
             strict_sni: this.strict_sni,
             fallback: this.fallback,
             server_id: this.server_id,
+            quic_cc: this.quic_cc || 'bbr',
         };
         if (this.replay_file) {
             result.replay_file = this.replay_file;
+        }
+        if (this.fec_mode) {
+            result.fec_mode = this.fec_mode;
+        }
+        if (this.harq) {
+            result.harq = true;
+        }
+        if (this.calibrate) {
+            result.calibrate = true;
+        }
+        if (this.quic_look) {
+            result.quic_look = true;
+            if (this.look_target) {
+                result.look_target = this.look_target;
+            }
+        }
+        if (this.cipher) {
+            result.cipher = this.cipher;
         }
         return result;
     }

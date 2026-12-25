@@ -4,6 +4,7 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
+	"net"
 	"strings"
 
 	"x-ui/database/model"
@@ -380,12 +381,42 @@ func (s *SubJsonService) genChitanda(inbound *model.Inbound, streamSettings json
 		psk, _ = inboundSettings["psk"].(string)
 	}
 
+	quicCC, _ := inboundSettings["quic_cc"].(string)
+	quicCC = strings.ToLower(strings.TrimSpace(quicCC))
+	if quicCC == "" {
+		quicCC = "bbr"
+	}
+	fecMode, _ := inboundSettings["fec_mode"].(string)
+	if fecMode == "" {
+		fecMode, _ = inboundSettings["fec"].(string)
+	}
+	fecMode = strings.ToLower(strings.TrimSpace(fecMode))
+	harq, _ := inboundSettings["harq"].(bool)
+	calibrate, _ := inboundSettings["calibrate"].(bool)
+	quicLook, _ := inboundSettings["quic_look"].(bool)
+	lookName := ""
+	if lt, ok := inboundSettings["look_target"].(string); ok && strings.TrimSpace(lt) != "" {
+		lookName = strings.TrimSpace(lt)
+		if host, _, err := net.SplitHostPort(lookName); err == nil && host != "" {
+			lookName = host
+		}
+	}
+	cipherName, _ := inboundSettings["cipher"].(string)
+	cipherName = strings.ToLower(strings.TrimSpace(cipherName))
+
 	chitandaSetting := ChitandaOutboundSetting{
 		Server:     fmt.Sprintf("%s:%d", inbound.Listen, inbound.Port),
 		ServerName: serverName,
 		ServerID:   serverID,
 		PSK:        psk,
 		Transport:  transport,
+		QUICCC:     quicCC,
+		FECMode:    fecMode,
+		HARQ:       harq,
+		Calibrate:  calibrate,
+		QUICLook:   quicLook,
+		LookName:   lookName,
+		Cipher:     cipherName,
 	}
 	if transport != "stream" {
 		chitandaSetting.Path = path
@@ -419,6 +450,13 @@ type ChitandaOutboundSetting struct {
 	PoolSize    int    `json:"pool_size,omitempty"`
 	AutoScale   bool   `json:"auto_scale,omitempty"`
 	MaxPoolSize int    `json:"max_pool_size,omitempty"`
+	QUICCC      string `json:"quic_cc,omitempty"`
+	FECMode     string `json:"fec_mode,omitempty"`
+	HARQ        bool   `json:"harq,omitempty"`
+	Calibrate   bool   `json:"calibrate,omitempty"`
+	QUICLook    bool   `json:"quic_look,omitempty"`
+	LookName    string `json:"look_name,omitempty"`
+	Cipher      string `json:"cipher,omitempty"`
 }
 
 type OutboundSettings struct {
