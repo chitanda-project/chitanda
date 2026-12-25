@@ -148,6 +148,7 @@ type plainUDPConn struct {
 	syncRemaining atomic.Int32
 	syncNextAtNs  atomic.Int64
 	syncDataPkts  atomic.Int32
+	sendMu        sync.Mutex
 
 	closed    atomic.Bool
 	replayMu  sync.Mutex
@@ -412,6 +413,35 @@ func (c *plainUDPConn) sendWire(pkt []byte, dst *net.UDPAddr) error {
 	return err
 }
 
+// sendEncodedOne and sendEncoded serialize wire sequence allocation inside
+// c.codec.Encode* with c.sendWire so concurrent sender goroutines (WriteTo,
+// runFECMaintenance, runPathProber, ReadFrom feedback, calibration) never emit
+// out-of-order sequence numbers that would trigger false peer loss reports.
+func (c *plainUDPConn) sendEncodedOne(dst *net.UDPAddr, encode func() ([]byte, error)) error {
+	c.sendMu.Lock()
+	defer c.sendMu.Unlock()
+	pkt, err := encode()
+	if err != nil {
+		return err
+	}
+	return c.sendWire(pkt, dst)
+}
+
+func (c *plainUDPConn) sendEncoded(dst *net.UDPAddr, encode func() ([][]byte, error)) error {
+	c.sendMu.Lock()
+	defer c.sendMu.Unlock()
+	pkts, err := encode()
+	if err != nil {
+		return err
+	}
+	for _, pkt := range pkts {
+		if err := c.sendWire(pkt, dst); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (c *plainUDPConn) isWireV3Enabled() bool {
 	return c.fecSend != nil ||
 		c.opts.Calibrate ||
@@ -446,11 +476,10 @@ func (c *plainUDPConn) sendSessionSync(dst *net.UDPAddr, now time.Time) {
 		RTT:     rtt,
 		Flags:   flags,
 	})
-	pkt, err := c.codec.EncodeControlFrameShaped(plainudp.DirClientToServer, c.sessionID, frame, now, cfg)
-	if err != nil {
-		return
-	}
-	if err := c.sendWire(pkt, dst); err == nil {
+	err := c.sendEncodedOne(dst, func() ([]byte, error) {
+		return c.codec.EncodeControlFrameShaped(plainudp.DirClientToServer, c.sessionID, frame, now, cfg)
+	})
+	if err == nil {
 		c.lastSyncRTTNs.Store(int64(rtt))
 		c.lastSyncAtNs.Store(now.UnixNano())
 	}
@@ -596,11 +625,9 @@ func (c *plainUDPConn) runBackgroundCalibration(ctx context.Context, target *net
 		}()
 
 		sentAt := time.Now()
-		pkt, err := c.codec.EncodeCalibProbe(c.sessionID, probeID, wireLen, outer, sentAt)
-		if err != nil {
-			return false, err
-		}
-		if err := c.sendWire(pkt, target); err != nil {
+		if err := c.sendEncodedOne(target, func() ([]byte, error) {
+			return c.codec.EncodeCalibProbe(c.sessionID, probeID, wireLen, outer, sentAt)
+		}); err != nil {
 			return false, err
 		}
 		select {
@@ -653,11 +680,9 @@ func (c *plainUDPConn) runPathProber(ctx context.Context) {
 				target := &net.UDPAddr{IP: append(net.IP(nil), cur.IP...), Port: port}
 				c.pathSel.RecordProbeSent(uint8(i))
 				now := time.Now()
-				pkt, err := c.codec.EncodePathProbe(c.sessionID, probeID, uint8(i), now.UnixNano(), now)
-				if err != nil {
-					continue
-				}
-				_ = c.sendWire(pkt, target)
+				_ = c.sendEncodedOne(target, func() ([]byte, error) {
+					return c.codec.EncodePathProbe(c.sessionID, probeID, uint8(i), now.UnixNano(), now)
+				})
 			}
 		}
 	}
@@ -678,18 +703,16 @@ func (c *plainUDPConn) runFECMaintenance(ctx context.Context) {
 			c.sizingMu.RUnlock()
 			if c.fecSend != nil {
 				for _, rf := range c.fecSend.FlushIdle(now, 12*time.Millisecond) {
-					if wires, err := c.codec.EncodeFECFrameShaped(plainudp.DirClientToServer, c.sessionID, rf, now, cfg); err == nil {
-						for _, wire := range wires {
-							_ = c.sendWire(wire, dst)
-						}
-					}
+					_ = c.sendEncoded(dst, func() ([][]byte, error) {
+						return c.codec.EncodeFECFrameShaped(plainudp.DirClientToServer, c.sessionID, rf, now, cfg)
+					})
 				}
 			}
 			if c.fecRecv != nil {
 				for _, nack := range c.fecRecv.PendingHARQNacks(now) {
-					if wire, err := c.codec.EncodeFrame(plainudp.DirClientToServer, c.sessionID, nack, now); err == nil {
-						_ = c.sendWire(wire, dst)
-					}
+					_ = c.sendEncodedOne(dst, func() ([]byte, error) {
+						return c.codec.EncodeFrame(plainudp.DirClientToServer, c.sessionID, nack, now)
+					})
 				}
 			}
 		}
@@ -807,9 +830,10 @@ func (c *plainUDPConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 		// Close the Auto-FEC feedback loop from authenticated server sequence gaps.
 		if c.fecRecv != nil {
 			if rep := c.fecRecv.ObserveFrame(fr.Seq, fr.FrameType, now); rep != nil {
-				if wire, rerr := c.codec.EncodeFrame(plainudp.DirClientToServer, c.sessionID, rep, now); rerr == nil {
-					_ = c.sendWire(wire, c.currentServerAddr())
-				}
+				dst := c.currentServerAddr()
+				_ = c.sendEncodedOne(dst, func() ([]byte, error) {
+					return c.codec.EncodeFrame(plainudp.DirClientToServer, c.sessionID, rep, now)
+				})
 			}
 		}
 
@@ -840,11 +864,9 @@ func (c *plainUDPConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 					c.sizingMu.RUnlock()
 					dst := c.currentServerAddr()
 					for _, rf := range c.fecSend.HandleHARQNack(genID, missing, now) {
-						if wires, werr := c.codec.EncodeFECFrameShaped(plainudp.DirClientToServer, c.sessionID, rf, now, cfg); werr == nil {
-							for _, wire := range wires {
-								_ = c.sendWire(wire, dst)
-							}
-						}
+						_ = c.sendEncoded(dst, func() ([][]byte, error) {
+							return c.codec.EncodeFECFrameShaped(plainudp.DirClientToServer, c.sessionID, rf, now, cfg)
+						})
 					}
 				}
 			}
@@ -932,33 +954,23 @@ func (c *plainUDPConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 						if idx == 0 {
 							break
 						}
-						wires, werr := c.codec.EncodeFECFrameShaped(plainudp.DirClientToServer, c.sessionID, piece, now, cfg)
-						if werr != nil {
-							return 0, werr
-						}
-						for _, wire := range wires {
-							if err := c.sendWire(wire, dst); err != nil {
-								return 0, err
-							}
+						if err := c.sendEncoded(dst, func() ([][]byte, error) {
+							return c.codec.EncodeFECFrameShaped(plainudp.DirClientToServer, c.sessionID, piece, now, cfg)
+						}); err != nil {
+							return 0, err
 						}
 						continue
 					}
 					usedAny = true
-					wires, werr := c.codec.EncodeFECFrameShaped(plainudp.DirClientToServer, c.sessionID, dataFrame, now, cfg)
-					if werr != nil {
-						return 0, werr
-					}
-					for _, wire := range wires {
-						if err := c.sendWire(wire, dst); err != nil {
-							return 0, err
-						}
+					if err := c.sendEncoded(dst, func() ([][]byte, error) {
+						return c.codec.EncodeFECFrameShaped(plainudp.DirClientToServer, c.sessionID, dataFrame, now, cfg)
+					}); err != nil {
+						return 0, err
 					}
 					for _, rf := range repairFrames {
-						if rws, rerr := c.codec.EncodeFECFrameShaped(plainudp.DirClientToServer, c.sessionID, rf, now, cfg); rerr == nil {
-							for _, rw := range rws {
-								_ = c.sendWire(rw, dst)
-							}
-						}
+						_ = c.sendEncoded(dst, func() ([][]byte, error) {
+							return c.codec.EncodeFECFrameShaped(plainudp.DirClientToServer, c.sessionID, rf, now, cfg)
+						})
 					}
 				}
 				if usedAny {
@@ -969,23 +981,17 @@ func (c *plainUDPConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 	}
 
 	if cfg.Window.Active() || c.opts.Calibrate || c.opts.QUICLook {
-		pkts, err := c.codec.EncodePacketShaped(plainudp.DirClientToServer, c.sessionID, address, p, now, cfg)
-		if err != nil {
+		if err := c.sendEncoded(dst, func() ([][]byte, error) {
+			return c.codec.EncodePacketShaped(plainudp.DirClientToServer, c.sessionID, address, p, now, cfg)
+		}); err != nil {
 			return 0, err
-		}
-		for _, pkt := range pkts {
-			if err := c.sendWire(pkt, dst); err != nil {
-				return 0, err
-			}
 		}
 		return len(p), nil
 	}
 
-	packet, err := c.codec.EncodePacket(nil, plainudp.DirClientToServer, c.sessionID, address, p, now)
-	if err != nil {
-		return 0, err
-	}
-	if err := c.sendWire(packet, dst); err != nil {
+	if err := c.sendEncodedOne(dst, func() ([]byte, error) {
+		return c.codec.EncodePacket(nil, plainudp.DirClientToServer, c.sessionID, address, p, now)
+	}); err != nil {
 		return 0, err
 	}
 	return len(p), nil
