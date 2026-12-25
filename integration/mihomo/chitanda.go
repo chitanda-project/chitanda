@@ -9,6 +9,7 @@ import (
 	"net"
 	"reflect"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -37,6 +38,14 @@ type ChitandaOption struct {
 	Cooldown         int    `proxy:"cooldown,omitempty"`
 	UDP              *bool  `proxy:"udp,omitempty"`
 	SkipCertVerify   bool   `proxy:"skip-cert-verify,omitempty"`
+	QUICCC           string `proxy:"quic-cc,omitempty"`   // "bbr" (default) or "cubic"
+	FECMode          string `proxy:"fec-mode,omitempty"`  // "", "auto", "on", "off"
+	HARQ             bool   `proxy:"harq,omitempty"`      // Bounded HARQ on-demand repairs
+	Calibrate        bool   `proxy:"calibrate,omitempty"` // Drop-window calibration & PMTU discovery
+	QUICLook         bool   `proxy:"quic-look,omitempty"` // Chrome QUIC v1 Initial camouflage
+	LookName         string `proxy:"look-name,omitempty"` // SNI for quic-look
+	Cipher           string `proxy:"cipher,omitempty"`    // "", "xchacha20-poly1305" (default), "aes-256-gcm" (VAES)
+	UDPPorts         []int  `proxy:"udp-ports,omitempty"` // Multi-port OWD migration targets
 }
 
 type Chitanda struct {
@@ -154,6 +163,14 @@ func (c *Chitanda) getClient() (*client.Client, error) {
 		MaxPoolSize:        c.option.MaxPoolSize,
 		Autoscaler:         scaler,
 		InsecureSkipVerify: c.option.SkipCertVerify,
+		QUICCC:             strings.ToLower(strings.TrimSpace(c.option.QUICCC)),
+		FECMode:            strings.ToLower(strings.TrimSpace(c.option.FECMode)),
+		HARQ:               c.option.HARQ,
+		Calibrate:          c.option.Calibrate,
+		QUICLook:           c.option.QUICLook,
+		LookName:           strings.TrimSpace(c.option.LookName),
+		Cipher:             strings.ToLower(strings.TrimSpace(c.option.Cipher)),
+		UDPPorts:           c.option.UDPPorts,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			return c.dialer.DialContext(ctx, network, addr)
 		},
