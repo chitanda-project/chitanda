@@ -15,8 +15,8 @@ jobs:
       matrix:
         go: ['1.26.x', '1.27.x']
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version: ${{ matrix.go }}
       - run: go test -mod=mod -race ./internal/... ./pkg/... -count=1 -timeout=180s
@@ -42,8 +42,8 @@ jobs:
       GOFLAGS: -tags=http2legacy
       CHITANDA_REQUIRE_H2_PADDING: "1"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
       - run: python3 -m unittest discover -s scripts -p test_inject_xray.py
@@ -96,11 +96,11 @@ jobs:
       GOFLAGS: -tags=http2legacy
       CHITANDA_REQUIRE_H2_PADDING: "1"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version: stable
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
       - name: Inject into latest released Mihomo
