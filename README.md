@@ -33,21 +33,21 @@ Chitanda は、セルフホスト（自前運用）サーバー環境向けに�
 - 📁 **[設定例ディレクトリ (Examples)](examples/)**
 - 📦 **[GitHub 自動ビルドバイナリ (Releases)](https://github.com/chitanda-project/chitanda/releases)**
 
-### 重大升级汇总（2026-12-25：Xray v26.12.22 + BBR + Wire v3 + 双栈自适应 + 原生 Tsubasa + SIMD/VAES）
+### 主なアップデートまとめ（2026-12-25：Xray v26.12.22 + BBR + Wire v3 + デュアルスタック + ネイティブ Tsubasa + SIMD/VAES）
 
-- **Xray-core 迁移至 `v26.12.22`**：适配 `core/creators.go`（替代已移除的 `main/distro/all` 与 `common.RegisterConfig`），`udpListener` 入队/出队/丢弃/关闭 drain 四路径预算计费严格一致，保留取消上下文与拨号路径。
-- **H3 / QUIC 默认启用 BBR 拥塞控制**：新增 `pkg/bbr` 与 `scripts/patch-bbr.go`（BBRv1 状态机 + BBRv2 式极端丢包保护，单轮丢包 ≥ 20% 时柔和收敛 `inflightHi`），Xray Core 与 Mihomo（Stable / Alpha）的 `vendor/github.com/quic-go/quic-go/` **均已默认启用 BBR**（初始化及路径迁移一致生效）；可通过环境变量 `CHITANDA_QUIC_CC=cubic` 或节点配置 `quic_cc: "cubic"` 应急回退。
-- **PlainUDP Wire v3 + 服务端双栈自适应**：
-  - 单端口同时兼容并按 `sessionID` 自动匹配回包格式：Wire v2（`XChaCha20-Poly1305`）、Wire v3（`AES-256-GCM / VAES`）、`QUIC Look`（两种密码均支持）以及 `CalibProbe` / `PathProbe` / `Frag` 控制帧，升级服务端零断连。
-  - **默认开启优化项**（Xray / Mihomo / 面板一致）：`quic_cc: "bbr"`、`fec_mode: "auto"`（无丢包 0 冗余自适应）、`harq: true`（按需选择性补包）、`calibrate: true`（Drop-Window 与 PMTU 自动校准）、`cipher: "aes-256-gcm"`（VAES 硬件加速，老 CPU 自动退 AES-NI）。
-  - **`quic_look` 默认关闭（按需开启）**：Chrome QUIC v1 Initial（X25519 + ML-KEM-768）+ Short-Header 伪装与 3× 防放大真实 HTTP/3 站点回落，仅在配置显式开启时启用。
-- **SIMD / VAES 硬件加速**：
-  - `internal/fec/`：SSSE3 / AVX2 / GFNI-256 / GFNI-512 / ARM64 NEON / EOR3 GF(256) 内核（Hygon C86-3G 实测 AVX2 **14.6 GB/s** vs 纯 Go 1.45 GB/s，约 **10.1×** 加速，0 allocs/op）。
-  - `internal/vaes/`：AVX-512 / AVX2 VAES + VPCLMULQDQ AES-256-GCM 硬件加速内核（自动检测 CPU 并回退 AES-NI）。
-- **Xray Core 原生集成 `tsubasa` 协议**：`Build Xray Core` 已内置 `third_party/tsubasa`、`proxy/tsubasa` 与 `infra/conf/tsubasa.go`（含多用户、QUIC Look、GF(256) FEC/HARQ 与多路径出站），并通过 `-race` 回归测试。*(注：上游 `MetaCubeX/mihomo` 暂未原生支持 `tsubasa`，目前 Mihomo 侧仅支持 Chitanda BBR/Wire v3/VAES。)*
-- **Mihomo 适配器同步 Wire v3 / VAES 配置项**：`integration/mihomo/chitanda.go` 已支持 `quic-cc`、`fec-mode`、`harq`、`calibrate`、`quic-look`、`look-name`、`cipher`、`udp-ports`。
-- **`3x-ui` 分支同步升级**：内置内核升至 `chitanda v26.12.22`（含 BBR 默认、Wire v3、SIMD/VAES 与原生 `tsubasa`），新增 Chitanda Wire v3/BBR 与 `tsubasa` 入站/出站可视化表单、多用户管理及 `tsubasa://` / JSON 订阅。
-- **CI 升级至 Node 24 兼容版本**：`checkout@v7`、`setup-go@v7`、`setup-python@v7`、`action-gh-release@v3`（`clobber` 已迁移至 `overwrite_files: true`）。
+- **Xray-core `v26.12.22` への移行**：削除された `main/distro/all` と `common.RegisterConfig` を `core/creators.go` へ移行。`udpListener` のキューイング／デキュー／破棄／クローズ drain の 4 経路でメモリ予算計上を厳密に統一し、キャンセルコンテキストとダイヤル経路を保持。
+- **H3 / QUIC の BBR 輻輳制御をデフォルト化**：`pkg/bbr` と `scripts/patch-bbr.go` を追加（BBRv1 ステートマシン + BBRv2 型の極端なパケットロス保護：1 ラウンドのロス率 ≥ 20% 時に `inflightHi` を緩やかに調整）。Xray Core および Mihomo（Stable / Alpha）の `vendor/github.com/quic-go/quic-go/` **双方で初期接続・パスマイグレーションともにデフォルトで BBR を有効化**。環境変数 `CHITANDA_QUIC_CC=cubic` または設定 `quic_cc: "cubic"` で Cubic へフォールバック可能。
+- **PlainUDP Wire v3 + サーバー側デュアルスタック自動判別**：
+  - 単一ポートで Wire v2（`XChaCha20-Poly1305`）、Wire v3（`AES-256-GCM / VAES`）、`QUIC Look`（両暗号方式対応）、および `CalibProbe` / `PathProbe` / `Frag` 制御フレームを同時受け入れ。`sessionID` ごとに暗号方式とフレーミングを記憶して応答するため、既存クライアントとの無停止移行が可能。
+  - **デフォルト有効の最適化（Xray / Mihomo / パネル共通）**：`quic_cc: "bbr"`、`fec_mode: "auto"`（無ロス時オーバーヘッド 0 の適応型）、`harq: true`（必要時の選択的補完）、`calibrate: true`（Drop-Window / PMTU 自動測定）、`cipher: "aes-256-gcm"`（VAES ハードウェアアクセラレーション、非対応 CPU は自動で AES-NI にフォールバック）。
+  - **`quic_look` はデフォルト無効（オプトイン）**：Chrome QUIC v1 Initial（X25519 + ML-KEM-768）＋ Short-Header 偽装と 3× アンチアンプリフィケーション付き HTTP/3 サイトフォールバックは、設定で明示的に有効化した時のみ動作。
+- **SIMD / VAES ハードウェアアクセラレーション**：
+  - `internal/fec/`：SSSE3 / AVX2 / GFNI-256 / GFNI-512 / ARM64 NEON / EOR3 GF(256) カーネルを実装（Hygon C86-3G 実測で AVX2 **14.6 GB/s** vs 純 Go 1.45 GB/s、約 **10.1×** 高速化・0 allocs/op）。
+  - `internal/vaes/`：AVX-512 / AVX2 VAES + VPCLMULQDQ による AES-256-GCM 高速化カーネル（CPU 自動検出・AES-NI フォールバック）。
+- **Xray Core へのネイティブ `tsubasa` 統合**：`Build Xray Core` に `third_party/tsubasa`、`proxy/tsubasa`、`infra/conf/tsubasa.go`（マルチユーザー、QUIC Look、GF(256) FEC/HARQ、マルチパスアウトバウンド対応）を組み込み、`-race` 回帰テストを通過。*（注：上流の `MetaCubeX/mihomo` は現時点で `tsubasa` に未対応のため、Mihomo 側は Chitanda BBR / Wire v3 / VAES のみ対応。）*
+- **Mihomo アダプターの Wire v3 / VAES オプション対応**：`integration/mihomo/chitanda.go` で `quic-cc`、`fec-mode`、`harq`、`calibrate`、`quic-look`、`look-name`、`cipher`、`udp-ports` をサポート。
+- **`3x-ui` ブランチ同期更新**：同梱カーネルを `chitanda v26.12.22`（BBR デフォルト・Wire v3・SIMD/VAES・ネイティブ `tsubasa` 入り）に更新し、Chitanda Wire v3 / BBR および `tsubasa` のインバウンド／アウトバウンド GUI フォーム、マルチユーザー管理、`tsubasa://`・JSON サブスクリプションを追加。
+- **CI を Node 24 対応バージョンへ更新**：`checkout@v7`、`setup-go@v7`、`setup-python@v7`、`action-gh-release@v3`（`clobber` は `overwrite_files: true` へ移行）。
 
 ### RawStream 关闭与按需缓冲（2026-10-16 第三轮）
 
@@ -307,15 +307,15 @@ proxies:
     psk: "your-32-byte-secure-pre-shared-key-here"
     transport: "stream"
     server-id: "tokyo-node-01"
-    # 以下为默认已启用项（如需覆盖可显式指定）：
+    # 以下はデフォルトで有効（上書きしたい場合のみ明示指定）:
     # fec-mode: "auto"           # auto | on | off
     # harq: true
     # calibrate: true
     # cipher: "aes-256-gcm"      # aes-256-gcm (VAES) | xchacha20-poly1305
-    # quic-look: false           # 按需开启（开启后配合 look-name）
+    # quic-look: false           # オプトイン（有効時は look-name を併用）
     udp: true
 
-  # モード 3: H3 ネイティブ QUIC モード (HTTP/3 0-RTT + 默认 BBR + Head-of-Line ブロッキングなし)
+  # モード 3: H3 ネイティブ QUIC モード (HTTP/3 0-RTT + デフォルト BBR + Head-of-Line ブロッキングなし)
   - name: "Chitanda-H3-Tokyo"
     type: chitanda
     server: jp.example.com
@@ -324,7 +324,7 @@ proxies:
     path: "/api/v1/sync"
     transport: "h3"
     sni: "jp.example.com"
-    # quic-cc: "bbr"             # bbr (默认) | cubic
+    # quic-cc: "bbr"             # bbr (デフォルト) | cubic
     udp: true
 
   # モード 4: Auto インテリジェント自己治癒モード (H2 主線 + 障害時 H3 へフォールバック)
