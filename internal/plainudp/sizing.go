@@ -294,6 +294,28 @@ func (c *Codec) EncodeFECFrameShaped(
 	return c.encodeFragmented(dir, sessionID, fecFrame, now, cfg)
 }
 
+// EncodeControlFrameShaped encrypts a fixed-header Wire v3 control frame (such
+// as FrameSessionSync) while avoiding cfg.Window via trailing random padding
+// when room remains below cfg.MaxWire.
+func (c *Codec) EncodeControlFrameShaped(
+	dir Direction,
+	sessionID uint64,
+	ctrlFrame []byte,
+	now time.Time,
+	cfg SizingConfig,
+) ([]byte, error) {
+	maxWire := cfg.maxWire()
+	wireLen := cfg.OuterOverhead + baseAEADWireOverhead + len(ctrlFrame)
+	if cfg.Window.Contains(wireLen) && cfg.Policy != PolicySplit && cfg.Window.Hi+1 <= maxWire {
+		padLen := (cfg.Window.Hi + 1) - wireLen
+		padded := make([]byte, len(ctrlFrame)+padLen)
+		copy(padded, ctrlFrame)
+		_, _ = rand.Read(padded[len(ctrlFrame):])
+		return c.encodeRawPlaintext(nil, dir, sessionID, padded, now)
+	}
+	return c.encodeRawPlaintext(nil, dir, sessionID, ctrlFrame, now)
+}
+
 var globalFragCounter atomic.Uint32
 
 func (c *Codec) nextFragID() uint32 {

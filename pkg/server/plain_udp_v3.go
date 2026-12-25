@@ -39,14 +39,68 @@ type sessionEncoder struct {
 }
 
 type sessionWireMode struct {
-	sendSeq   atomic.Uint64
-	encoder   atomic.Pointer[sessionEncoder]
-	fecSend   *plainudp.FECSender
-	fecRecv   *plainudp.FECReceiver
-	seenV3    atomic.Bool
-	pendMu    sync.Mutex
-	replies   [][]byte
-	recovered []recoveredDatagram
+	sendSeq       atomic.Uint64
+	encoder       atomic.Pointer[sessionEncoder]
+	fecSend       *plainudp.FECSender
+	fecRecv       *plainudp.FECReceiver
+	seenV3        atomic.Bool
+	hasPeerSizing atomic.Bool
+	sizingMu      sync.RWMutex
+	sizingCfg     plainudp.SizingConfig
+	pendMu        sync.Mutex
+	replies       [][]byte
+	recovered     []recoveredDatagram
+}
+
+func (mode *sessionWireMode) sizingConfig(enc *sessionEncoder) plainudp.SizingConfig {
+	outer := 0
+	if enc != nil && enc.qs != nil {
+		outer = plainudp.QUICShortHeaderSize
+	}
+	if mode == nil {
+		return plainudp.SizingConfig{MaxWire: 1452, OuterOverhead: outer, Policy: plainudp.PolicyAuto}
+	}
+	mode.sizingMu.RLock()
+	cfg := mode.sizingCfg
+	mode.sizingMu.RUnlock()
+	if cfg.MaxWire <= 0 {
+		cfg.MaxWire = 1452
+	}
+	cfg.OuterOverhead = outer
+	return cfg
+}
+
+func (mode *sessionWireMode) applySessionSync(info plainudp.SessionSyncInfo) {
+	if mode == nil {
+		return
+	}
+	mode.sizingMu.Lock()
+	if info.MaxWire >= 256 {
+		mw := info.MaxWire
+		if mw > 1472 {
+			mw = 1472
+		}
+		mode.sizingCfg.MaxWire = mw
+	} else if mode.sizingCfg.MaxWire <= 0 {
+		mode.sizingCfg.MaxWire = 1452
+	}
+	mode.sizingCfg.Window = info.Window
+	if info.Flags&plainudp.SessionSyncFlagPolicySplit != 0 {
+		mode.sizingCfg.Policy = plainudp.PolicySplit
+	} else {
+		mode.sizingCfg.Policy = plainudp.PolicyAuto
+	}
+	mode.sizingMu.Unlock()
+	mode.hasPeerSizing.Store(true)
+
+	if info.RTT > 0 {
+		if mode.fecSend != nil {
+			mode.fecSend.SetRTT(info.RTT)
+		}
+		if mode.fecRecv != nil {
+			mode.fecRecv.SetRTT(info.RTT)
+		}
+	}
 }
 
 // A shared server codec serves many sessions. Its global sequence would
@@ -83,12 +137,13 @@ func (c *PlainUDPCodec) harqEnabledFromOpts() bool {
 	if strings.EqualFold(strings.TrimSpace(c.opts.FECMode), "off") {
 		return false
 	}
-	// Dual-stack default: honor opts.HARQ when explicitly configured, and allow
-	// HARQ when FECMode is empty or auto/on (default-on behavior in v3).
+	// Dual-stack default: when zero-value PlainUDPV3Options is used (no v3
+	// options specified explicitly), preserve default-on HARQ behavior in v3.
+	// Once any v3 option is explicitly set, honor opts.HARQ strictly.
 	if c.opts.FECMode == "" && !c.opts.HARQ && !c.opts.Calibrate && !c.opts.QUICLook && c.opts.Cipher == "" {
 		return true
 	}
-	return c.opts.HARQ || strings.EqualFold(strings.TrimSpace(c.opts.FECMode), "auto")
+	return c.opts.HARQ
 }
 
 func (c *PlainUDPCodec) getOrCreateSessionMode(sessionID uint64, codec *plainudp.Codec, qs *quicLookSession) *sessionWireMode {
@@ -133,18 +188,6 @@ func (c *PlainUDPCodec) encodeSessionFrame(sessionID uint64, mode *sessionWireMo
 	return raw, nil
 }
 
-func sessionSizingConfig(enc *sessionEncoder) plainudp.SizingConfig {
-	outer := 0
-	if enc != nil && enc.qs != nil {
-		outer = plainudp.QUICShortHeaderSize
-	}
-	return plainudp.SizingConfig{
-		MaxWire:       1452,
-		OuterOverhead: outer,
-		Policy:        plainudp.PolicyAuto,
-	}
-}
-
 func (c *PlainUDPCodec) encodeSessionFECFrame(sessionID uint64, mode *sessionWireMode, fecFrame []byte, now time.Time) ([][]byte, error) {
 	if mode == nil {
 		return nil, plainudp.ErrDecryptionFailed
@@ -153,7 +196,7 @@ func (c *PlainUDPCodec) encodeSessionFECFrame(sessionID uint64, mode *sessionWir
 	if enc == nil {
 		return nil, plainudp.ErrDecryptionFailed
 	}
-	raws, err := enc.codec.EncodeFECFrameShaped(plainudp.DirServerToClient, sessionID, fecFrame, now, sessionSizingConfig(enc))
+	raws, err := enc.codec.EncodeFECFrameShaped(plainudp.DirServerToClient, sessionID, fecFrame, now, mode.sizingConfig(enc))
 	if err != nil {
 		return nil, err
 	}
@@ -423,11 +466,16 @@ func (c *PlainUDPCodec) HandleClientWireV3(packet []byte, now time.Time) (
 		return r
 	}
 
-	// Mark peer as Wire v3-capable as soon as any v3 frame arrives (so legacy v2
-	// clients never receive FrameLossReport or FEC frames).
+	// Mark peer as Wire v3-capable as soon as any v3-exclusive transport
+	// (QUIC-Look or AES-256-GCM) or v3 inner frame arrives (so legacy v2
+	// XChaCha20 clients never receive FrameLossReport or FEC frames).
+	if mode != nil && (activeQS != nil || (activeCodec != nil && strings.HasPrefix(activeCodec.ActiveCipher(), "aes-256-gcm"))) {
+		mode.seenV3.Store(true)
+	}
 	switch fr.FrameType {
 	case plainudp.FramePaddedData, plainudp.FrameFrag, plainudp.FrameCalibProbe, plainudp.FramePathProbe,
-		plainudp.FrameFECData, plainudp.FrameFECRepair, plainudp.FrameHARQNack, plainudp.FrameLossReport:
+		plainudp.FrameFECData, plainudp.FrameFECRepair, plainudp.FrameHARQNack, plainudp.FrameLossReport,
+		plainudp.FrameSessionSync:
 		if mode != nil {
 			mode.seenV3.Store(true)
 		}
@@ -481,6 +529,14 @@ func (c *PlainUDPCodec) HandleClientWireV3(packet []byte, now time.Time) (
 			}
 		}
 		return nil, true, fr.SessionID, "", nil, fr.Timestamp, fr.Seq, nil
+
+	case plainudp.FrameSessionSync:
+		if mode != nil {
+			if info, ok := plainudp.ParseSessionSyncFrame(fr.Body); ok {
+				mode.applySessionSync(info)
+			}
+		}
+		return pendingReport, true, fr.SessionID, "", nil, fr.Timestamp, fr.Seq, nil
 
 	case plainudp.FrameHARQNack:
 		if mode != nil && mode.fecSend != nil {
@@ -606,10 +662,10 @@ func (c *PlainUDPCodec) EncodeServerPacketsForSession(sessionID uint64, targetAd
 	if v, ok := c.sessionModes.Load(sessionID); ok {
 		mode := v.(*sessionWireMode)
 		if enc := mode.encoder.Load(); enc != nil {
+			cfg := mode.sizingConfig(enc)
 			if mode.seenV3.Load() && mode.fecSend != nil && mode.fecSend.Active() {
 				inner, err := plainudp.EncodeInnerBody(targetAddr, payload)
 				if err == nil {
-					cfg := sessionSizingConfig(enc)
 					pieces, serr := enc.codec.SplitInnerBodyForFEC(inner, cfg)
 					if serr == nil && len(pieces) > 0 {
 						var pkts [][]byte
@@ -640,6 +696,19 @@ func (c *PlainUDPCodec) EncodeServerPacketsForSession(sessionID uint64, targetAd
 						}
 					}
 				}
+			}
+			if mode.seenV3.Load() {
+				raws, err := enc.codec.EncodePacketShaped(plainudp.DirServerToClient, sessionID, targetAddr, payload, now, cfg)
+				if err != nil {
+					return nil, err
+				}
+				if enc.qs != nil {
+					for i, raw := range raws {
+						pn := uint16(enc.qs.pn.Add(1))
+						raws[i] = plainudp.WrapQUICShortHeader(nil, enc.qs.cid, pn, raw)
+					}
+				}
+				return raws, nil
 			}
 			raw, err := enc.codec.EncodePacket(nil, plainudp.DirServerToClient, sessionID, targetAddr, payload, now)
 			if err != nil {
