@@ -33,8 +33,192 @@ type quicLookSession struct {
 }
 
 type sessionWireMode struct {
-	codec *plainudp.Codec
-	qs    *quicLookSession
+	codec     *plainudp.Codec
+	qs        *quicLookSession
+	fecSend   *plainudp.FECSender
+	fecRecv   *plainudp.FECReceiver
+	seenV3    atomic.Bool
+	pendMu    sync.Mutex
+	replies   [][]byte
+	recovered []recoveredDatagram
+}
+
+type recoveredDatagram struct {
+	targetAddr string
+	payload    []byte
+	timestamp  uint64
+	seq        uint64
+}
+
+func (c *PlainUDPCodec) fecModeFromOpts() plainudp.FECMode {
+	switch strings.ToLower(strings.TrimSpace(c.opts.FECMode)) {
+	case "off":
+		return plainudp.FECModeOff
+	case "on":
+		return plainudp.FECModeOn
+	default:
+		return plainudp.FECModeAuto
+	}
+}
+
+func (c *PlainUDPCodec) harqEnabledFromOpts() bool {
+	if strings.EqualFold(strings.TrimSpace(c.opts.FECMode), "off") {
+		return false
+	}
+	// Dual-stack default: honor opts.HARQ when explicitly configured, and allow
+	// HARQ when FECMode is empty or auto/on (default-on behavior in v3).
+	if c.opts.FECMode == "" && !c.opts.HARQ && !c.opts.Calibrate && !c.opts.QUICLook && c.opts.Cipher == "" {
+		return true
+	}
+	return c.opts.HARQ || strings.EqualFold(strings.TrimSpace(c.opts.FECMode), "auto")
+}
+
+func (c *PlainUDPCodec) getOrCreateSessionMode(sessionID uint64, codec *plainudp.Codec, qs *quicLookSession) *sessionWireMode {
+	if v, ok := c.sessionModes.Load(sessionID); ok {
+		mode := v.(*sessionWireMode)
+		if codec != nil && mode.codec != codec {
+			mode.codec = codec
+		}
+		if qs != nil && mode.qs != qs {
+			mode.qs = qs
+		}
+		return mode
+	}
+	harq := c.harqEnabledFromOpts()
+	ctrl := plainudp.NewAutoFECController(plainudp.AutoFECConfig{
+		Mode:       c.fecModeFromOpts(),
+		EnableHARQ: harq,
+	})
+	mode := &sessionWireMode{
+		codec:   codec,
+		qs:      qs,
+		fecSend: plainudp.NewFECSender(ctrl),
+		fecRecv: plainudp.NewFECReceiver(harq),
+	}
+	actual, _ := c.sessionModes.LoadOrStore(sessionID, mode)
+	return actual.(*sessionWireMode)
+}
+
+func (c *PlainUDPCodec) encodeSessionFrame(sessionID uint64, mode *sessionWireMode, innerBody []byte, now time.Time) ([]byte, error) {
+	if mode == nil || mode.codec == nil {
+		return nil, plainudp.ErrDecryptionFailed
+	}
+	raw, err := mode.codec.EncodeFrame(plainudp.DirServerToClient, sessionID, innerBody, now)
+	if err != nil {
+		return nil, err
+	}
+	if mode.qs != nil {
+		pn := uint16(mode.qs.pn.Add(1))
+		return plainudp.WrapQUICShortHeader(nil, mode.qs.cid, pn, raw), nil
+	}
+	return raw, nil
+}
+
+// DrainSessionReplies returns and clears queued extra wire replies (e.g. from
+// HARQ NACK rounds or loss reports) produced for sessionID.
+func (c *PlainUDPCodec) DrainSessionReplies(sessionID uint64) [][]byte {
+	v, ok := c.sessionModes.Load(sessionID)
+	if !ok {
+		return nil
+	}
+	mode := v.(*sessionWireMode)
+	mode.pendMu.Lock()
+	defer mode.pendMu.Unlock()
+	if len(mode.replies) == 0 {
+		return nil
+	}
+	out := mode.replies
+	mode.replies = nil
+	return out
+}
+
+// DrainSessionRecovered returns and clears any extra datagrams recovered by
+// GF(256) FEC decoding for sessionID.
+func (c *PlainUDPCodec) DrainSessionRecovered(sessionID uint64) (targets []string, payloads [][]byte) {
+	v, ok := c.sessionModes.Load(sessionID)
+	if !ok {
+		return nil, nil
+	}
+	mode := v.(*sessionWireMode)
+	mode.pendMu.Lock()
+	defer mode.pendMu.Unlock()
+	if len(mode.recovered) == 0 {
+		return nil, nil
+	}
+	recs := mode.recovered
+	mode.recovered = nil
+	targets = make([]string, len(recs))
+	payloads = make([][]byte, len(recs))
+	for i, r := range recs {
+		targets[i] = r.targetAddr
+		payloads[i] = r.payload
+	}
+	return targets, payloads
+}
+
+// FlushIdleFECForSession seals any partially filled FEC generation and emits
+// pending bounded HARQ NACKs for one specific v3 sessionID.
+func (c *PlainUDPCodec) FlushIdleFECForSession(sid uint64, now time.Time) [][]byte {
+	v, ok := c.sessionModes.Load(sid)
+	if !ok {
+		return nil
+	}
+	mode := v.(*sessionWireMode)
+	if !mode.seenV3.Load() {
+		return nil
+	}
+	var pkts [][]byte
+	if mode.fecSend != nil {
+		for _, f := range mode.fecSend.FlushIdle(now, 12*time.Millisecond) {
+			if wire, err := c.encodeSessionFrame(sid, mode, f, now); err == nil {
+				pkts = append(pkts, wire)
+			}
+		}
+	}
+	if mode.fecRecv != nil {
+		for _, f := range mode.fecRecv.PendingHARQNacks(now) {
+			if wire, err := c.encodeSessionFrame(sid, mode, f, now); err == nil {
+				pkts = append(pkts, wire)
+			}
+		}
+	}
+	return pkts
+}
+
+// FlushIdleFEC seals any partially filled FEC generation and emits pending
+// bounded HARQ NACKs across active v3 sessions.
+func (c *PlainUDPCodec) FlushIdleFEC(now time.Time) map[uint64][][]byte {
+	var out map[uint64][][]byte
+	c.sessionModes.Range(func(k, v any) bool {
+		sid := k.(uint64)
+		mode := v.(*sessionWireMode)
+		if !mode.seenV3.Load() {
+			return true
+		}
+		var pkts [][]byte
+		if mode.fecSend != nil {
+			for _, f := range mode.fecSend.FlushIdle(now, 12*time.Millisecond) {
+				if wire, err := c.encodeSessionFrame(sid, mode, f, now); err == nil {
+					pkts = append(pkts, wire)
+				}
+			}
+		}
+		if mode.fecRecv != nil {
+			for _, f := range mode.fecRecv.PendingHARQNacks(now) {
+				if wire, err := c.encodeSessionFrame(sid, mode, f, now); err == nil {
+					pkts = append(pkts, wire)
+				}
+			}
+		}
+		if len(pkts) > 0 {
+			if out == nil {
+				out = make(map[uint64][][]byte)
+			}
+			out[sid] = pkts
+		}
+		return true
+	})
+	return out
 }
 
 // NewPlainUDPCodecWithOptions creates a dual-stack PlainUDPCodec that accepts
@@ -84,16 +268,16 @@ func (c *PlainUDPCodec) tryDecodeWithDualCipher(raw []byte, primary, alt *plainu
 	return nil, nil, err
 }
 
-func (c *PlainUDPCodec) recordSessionMode(sessionID uint64, codec *plainudp.Codec, qs *quicLookSession) {
+func (c *PlainUDPCodec) recordSessionMode(sessionID uint64, codec *plainudp.Codec, qs *quicLookSession) *sessionWireMode {
 	if codec == nil {
-		return
+		return nil
 	}
 	if qs != nil {
 		qs.activeMu.Lock()
 		qs.active = codec
 		qs.activeMu.Unlock()
 	}
-	c.sessionModes.Store(sessionID, &sessionWireMode{codec: codec, qs: qs})
+	return c.getOrCreateSessionMode(sessionID, codec, qs)
 }
 
 // HandleClientWireV3 processes one raw client UDP packet (dual-stack: accepts
@@ -177,7 +361,7 @@ func (c *PlainUDPCodec) HandleClientWireV3(packet []byte, now time.Time) (
 		}
 	}
 
-	c.recordSessionMode(fr.SessionID, activeCodec, activeQS)
+	mode := c.recordSessionMode(fr.SessionID, activeCodec, activeQS)
 
 	wrapReply := func(r []byte) []byte {
 		if activeQS != nil && len(r) > 0 {
@@ -187,8 +371,41 @@ func (c *PlainUDPCodec) HandleClientWireV3(packet []byte, now time.Time) (
 		return r
 	}
 
+	// Mark peer as Wire v3-capable as soon as any v3 frame arrives (so legacy v2
+	// clients never receive FrameLossReport or FEC frames).
+	switch fr.FrameType {
+	case plainudp.FramePaddedData, plainudp.FrameFrag, plainudp.FrameCalibProbe, plainudp.FramePathProbe,
+		plainudp.FrameFECData, plainudp.FrameFECRepair, plainudp.FrameHARQNack, plainudp.FrameLossReport:
+		if mode != nil {
+			mode.seenV3.Store(true)
+		}
+	}
+
+	// Queue sequence-gap loss report for v3 peers (zero overhead for legacy v2).
+	var pendingReport []byte
+	if mode != nil && mode.seenV3.Load() && mode.fecRecv != nil && fr.FrameType != plainudp.FrameLossReport && fr.FrameType != plainudp.FrameHARQNack {
+		if rep := mode.fecRecv.ObserveSeq(fr.Seq, now); rep != nil {
+			if wire, rerr := c.encodeSessionFrame(fr.SessionID, mode, rep, now); rerr == nil {
+				pendingReport = wire
+			}
+		}
+	}
+	enqueueReply := func(wire []byte) {
+		if len(wire) == 0 || mode == nil {
+			return
+		}
+		mode.pendMu.Lock()
+		if len(mode.replies) < 64 {
+			mode.replies = append(mode.replies, wire)
+		}
+		mode.pendMu.Unlock()
+	}
+
 	switch fr.FrameType {
 	case plainudp.FrameCalibProbe:
+		if pendingReport != nil {
+			enqueueReply(pendingReport)
+		}
 		r, rerr := activeCodec.EncodeCalibReply(fr.SessionID, fr.Body, outerOverhead, now)
 		if rerr != nil {
 			return nil, true, fr.SessionID, "", nil, fr.Timestamp, fr.Seq, rerr
@@ -196,11 +413,82 @@ func (c *PlainUDPCodec) HandleClientWireV3(packet []byte, now time.Time) (
 		return wrapReply(r), true, fr.SessionID, "", nil, fr.Timestamp, fr.Seq, nil
 
 	case plainudp.FramePathProbe:
+		if pendingReport != nil {
+			enqueueReply(pendingReport)
+		}
 		r, rerr := activeCodec.EncodePathPong(fr.SessionID, fr.Body, now.UnixNano(), now)
 		if rerr != nil {
 			return nil, true, fr.SessionID, "", nil, fr.Timestamp, fr.Seq, rerr
 		}
 		return wrapReply(r), true, fr.SessionID, "", nil, fr.Timestamp, fr.Seq, nil
+
+	case plainudp.FrameLossReport:
+		if mode != nil && mode.fecSend != nil {
+			if obs, lost, mb, ok := plainudp.ParseLossReportFrame(fr.Body); ok {
+				mode.fecSend.OnLossReport(obs, lost, mb, now)
+			}
+		}
+		return nil, true, fr.SessionID, "", nil, fr.Timestamp, fr.Seq, nil
+
+	case plainudp.FrameHARQNack:
+		if mode != nil && mode.fecSend != nil {
+			if genID, missing, ok := plainudp.ParseHARQNackFrame(fr.Body); ok {
+				repairs := mode.fecSend.HandleHARQNack(genID, missing, now)
+				var first []byte
+				for i, rf := range repairs {
+					wire, werr := c.encodeSessionFrame(fr.SessionID, mode, rf, now)
+					if werr != nil {
+						continue
+					}
+					if i == 0 {
+						first = wire
+					} else {
+						enqueueReply(wire)
+					}
+				}
+				return first, true, fr.SessionID, "", nil, fr.Timestamp, fr.Seq, nil
+			}
+		}
+		return nil, true, fr.SessionID, "", nil, fr.Timestamp, fr.Seq, nil
+
+	case plainudp.FrameFECData, plainudp.FrameFECRepair:
+		isRepair := fr.FrameType == plainudp.FrameFECRepair
+		sym, serr := plainudp.ParseFECFrame(fr.Body)
+		if serr != nil {
+			return pendingReport, true, fr.SessionID, "", nil, fr.Timestamp, fr.Seq, serr
+		}
+		deliveries, derr := mode.fecRecv.PushSymbol(sym, isRepair, now)
+		if derr != nil || len(deliveries) == 0 {
+			return pendingReport, true, fr.SessionID, "", nil, fr.Timestamp, fr.Seq, nil
+		}
+		var firstTarget string
+		var firstPayload []byte
+		hasFirst := false
+		for _, body := range deliveries {
+			tAddr, pLoad, ierr := plainudp.DecodeInnerBody(body)
+			if ierr != nil {
+				continue
+			}
+			if !hasFirst {
+				firstTarget, firstPayload = tAddr, pLoad
+				hasFirst = true
+			} else {
+				mode.pendMu.Lock()
+				if len(mode.recovered) < 64 {
+					mode.recovered = append(mode.recovered, recoveredDatagram{
+						targetAddr: tAddr,
+						payload:    pLoad,
+						timestamp:  fr.Timestamp,
+						seq:        fr.Seq,
+					})
+				}
+				mode.pendMu.Unlock()
+			}
+		}
+		if !hasFirst {
+			return pendingReport, true, fr.SessionID, "", nil, fr.Timestamp, fr.Seq, nil
+		}
+		return pendingReport, false, fr.SessionID, firstTarget, firstPayload, fr.Timestamp, fr.Seq, nil
 
 	case plainudp.FrameFrag:
 		if c.reasm == nil {
@@ -208,41 +496,75 @@ func (c *PlainUDPCodec) HandleClientWireV3(packet []byte, now time.Time) (
 		}
 		assembled, complete, rerr := c.reasm.Push(fr.SessionID, fr.Body, now)
 		if rerr != nil || !complete {
-			return nil, true, fr.SessionID, "", nil, fr.Timestamp, fr.Seq, rerr
+			return pendingReport, true, fr.SessionID, "", nil, fr.Timestamp, fr.Seq, rerr
 		}
 		tAddr, pLoad, ierr := plainudp.DecodeInnerBody(assembled)
 		if ierr != nil {
-			return nil, true, fr.SessionID, "", nil, fr.Timestamp, fr.Seq, ierr
+			return pendingReport, true, fr.SessionID, "", nil, fr.Timestamp, fr.Seq, ierr
 		}
-		return nil, false, fr.SessionID, tAddr, pLoad, fr.Timestamp, fr.Seq, nil
+		return pendingReport, false, fr.SessionID, tAddr, pLoad, fr.Timestamp, fr.Seq, nil
 
 	default:
 		tAddr, pLoad, ierr := plainudp.DecodeInnerBody(fr.Body)
 		if ierr != nil {
-			return nil, false, fr.SessionID, "", nil, fr.Timestamp, fr.Seq, ierr
+			return pendingReport, false, fr.SessionID, "", nil, fr.Timestamp, fr.Seq, ierr
 		}
-		return nil, false, fr.SessionID, tAddr, pLoad, fr.Timestamp, fr.Seq, nil
+		return pendingReport, false, fr.SessionID, tAddr, pLoad, fr.Timestamp, fr.Seq, nil
 	}
 }
 
-// EncodeServerPacketForSession encrypts a response using the exact cipher and
-// QUIC-Look framing negotiated/observed for that sessionID.
-func (c *PlainUDPCodec) EncodeServerPacketForSession(sessionID uint64, targetAddr string, payload []byte, now time.Time) ([]byte, error) {
+// EncodeServerPacketsForSession encrypts a response (and any GF(256) repair
+// packets emitted when the generation seals under active auto-FEC) using the
+// exact cipher and QUIC-Look framing negotiated for sessionID.
+func (c *PlainUDPCodec) EncodeServerPacketsForSession(sessionID uint64, targetAddr string, payload []byte, now time.Time) ([][]byte, error) {
 	if v, ok := c.sessionModes.Load(sessionID); ok {
 		mode := v.(*sessionWireMode)
 		if mode != nil && mode.codec != nil {
+			if mode.seenV3.Load() && mode.fecSend != nil {
+				inner, err := plainudp.EncodeInnerBody(targetAddr, payload)
+				if err == nil {
+					if dataFrame, repairFrames, usedFEC := mode.fecSend.WrapData(inner, now); usedFEC {
+						pkts := make([][]byte, 0, 1+len(repairFrames))
+						if wire, werr := c.encodeSessionFrame(sessionID, mode, dataFrame, now); werr == nil {
+							pkts = append(pkts, wire)
+						}
+						for _, rf := range repairFrames {
+							if wire, werr := c.encodeSessionFrame(sessionID, mode, rf, now); werr == nil {
+								pkts = append(pkts, wire)
+							}
+						}
+						if len(pkts) > 0 {
+							return pkts, nil
+						}
+					}
+				}
+			}
 			raw, err := mode.codec.EncodePacket(nil, plainudp.DirServerToClient, sessionID, targetAddr, payload, now)
 			if err != nil {
 				return nil, err
 			}
 			if mode.qs != nil {
 				pn := uint16(mode.qs.pn.Add(1))
-				return plainudp.WrapQUICShortHeader(nil, mode.qs.cid, pn, raw), nil
+				return [][]byte{plainudp.WrapQUICShortHeader(nil, mode.qs.cid, pn, raw)}, nil
 			}
-			return raw, nil
+			return [][]byte{raw}, nil
 		}
 	}
-	return c.codec.EncodePacket(nil, plainudp.DirServerToClient, sessionID, targetAddr, payload, now)
+	pkt, err := c.codec.EncodePacket(nil, plainudp.DirServerToClient, sessionID, targetAddr, payload, now)
+	if err != nil {
+		return nil, err
+	}
+	return [][]byte{pkt}, nil
+}
+
+// EncodeServerPacketForSession encrypts a response using the exact cipher and
+// QUIC-Look framing negotiated/observed for that sessionID.
+func (c *PlainUDPCodec) EncodeServerPacketForSession(sessionID uint64, targetAddr string, payload []byte, now time.Time) ([]byte, error) {
+	pkts, err := c.EncodeServerPacketsForSession(sessionID, targetAddr, payload, now)
+	if err != nil || len(pkts) == 0 {
+		return nil, err
+	}
+	return pkts[0], nil
 }
 
 // NewQUICLookFallback exposes the anti-amplification HTTP/3 site fallback relay

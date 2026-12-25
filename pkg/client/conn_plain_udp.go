@@ -48,7 +48,12 @@ type plainUDPConn struct {
 	sizingCfg  plainudp.SizingConfig
 	reasm      *plainudp.FragReassembler
 	autoFEC    *plainudp.AutoFECController
+	fecSend    *plainudp.FECSender
+	fecRecv    *plainudp.FECReceiver
 	pathSel    *plainudp.PathSelector
+
+	pendingMu   sync.Mutex
+	pendingRead [][]byte
 
 	calibMu      sync.Mutex
 	calibWaiters map[uint32]chan struct{}
@@ -186,11 +191,17 @@ func newPlainUDPConnWithOptions(
 	}
 
 	var autoFEC *plainudp.AutoFECController
+	var fecSend *plainudp.FECSender
+	var fecRecv *plainudp.FECReceiver
 	switch strings.ToLower(strings.TrimSpace(opts.FECMode)) {
 	case "auto":
 		autoFEC = plainudp.NewAutoFECController(plainudp.AutoFECConfig{Mode: plainudp.FECModeAuto, EnableHARQ: opts.HARQ})
+		fecSend = plainudp.NewFECSender(autoFEC)
+		fecRecv = plainudp.NewFECReceiver(opts.HARQ)
 	case "on":
 		autoFEC = plainudp.NewAutoFECController(plainudp.AutoFECConfig{Mode: plainudp.FECModeOn, EnableHARQ: opts.HARQ})
+		fecSend = plainudp.NewFECSender(autoFEC)
+		fecRecv = plainudp.NewFECReceiver(opts.HARQ)
 	}
 
 	var pathSel *plainudp.PathSelector
@@ -220,6 +231,8 @@ func newPlainUDPConnWithOptions(
 		sizingCfg:    plainudp.SizingConfig{MaxWire: 1452, OuterOverhead: outerOverhead, Policy: plainudp.PolicyAuto},
 		reasm:        plainudp.NewFragReassembler(2*time.Second, 256),
 		autoFEC:      autoFEC,
+		fecSend:      fecSend,
+		fecRecv:      fecRecv,
 		pathSel:      pathSel,
 		calibWaiters: make(map[uint32]chan struct{}),
 		pongWaiters:  make(map[uint32]chan struct{}),
@@ -228,6 +241,9 @@ func newPlainUDPConnWithOptions(
 
 	if opts.Calibrate {
 		go pc.runBackgroundCalibration(bgCtx)
+	}
+	if fecSend != nil || fecRecv != nil {
+		go pc.runFECMaintenance(bgCtx)
 	}
 	if pathSel != nil {
 		go pc.runPathProber(bgCtx)
@@ -349,9 +365,48 @@ func (c *plainUDPConn) runPathProber(ctx context.Context) {
 	}
 }
 
+func (c *plainUDPConn) runFECMaintenance(ctx context.Context) {
+	ticker := time.NewTicker(15 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-ticker.C:
+			dst := c.currentServerAddr()
+			if c.fecSend != nil {
+				for _, rf := range c.fecSend.FlushIdle(now, 12*time.Millisecond) {
+					if wire, err := c.codec.EncodeFrame(plainudp.DirClientToServer, c.sessionID, rf, now); err == nil {
+						_ = c.sendWire(wire, dst)
+					}
+				}
+			}
+			if c.fecRecv != nil {
+				for _, nack := range c.fecRecv.PendingHARQNacks(now) {
+					if wire, err := c.codec.EncodeFrame(plainudp.DirClientToServer, c.sessionID, nack, now); err == nil {
+						_ = c.sendWire(wire, dst)
+					}
+				}
+			}
+		}
+	}
+}
+
 func (c *plainUDPConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 	if c.closed.Load() {
 		return 0, nil, net.ErrClosed
+	}
+
+	c.pendingMu.Lock()
+	if len(c.pendingRead) > 0 {
+		body := c.pendingRead[0]
+		c.pendingRead = c.pendingRead[1:]
+		c.pendingMu.Unlock()
+		if targetAddrStr, payload, derr := plainudp.DecodeInnerBody(body); derr == nil {
+			return copy(p, payload), parseUDPAddr(targetAddrStr), nil
+		}
+	} else {
+		c.pendingMu.Unlock()
 	}
 
 	bufPtr := udpReadPool.Get().(*[]byte)
@@ -393,7 +448,67 @@ func (c *plainUDPConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 			continue
 		}
 
+		// Close the Auto-FEC feedback loop from authenticated server sequence gaps.
+		if c.fecRecv != nil && fr.FrameType != plainudp.FrameLossReport && fr.FrameType != plainudp.FrameHARQNack {
+			if rep := c.fecRecv.ObserveSeq(fr.Seq, now); rep != nil {
+				if wire, rerr := c.codec.EncodeFrame(plainudp.DirClientToServer, c.sessionID, rep, now); rerr == nil {
+					_ = c.sendWire(wire, c.currentServerAddr())
+				}
+			}
+		}
+
 		switch fr.FrameType {
+		case plainudp.FrameLossReport:
+			if c.fecSend != nil {
+				if obs, lost, mb, ok := plainudp.ParseLossReportFrame(fr.Body); ok {
+					c.fecSend.OnLossReport(obs, lost, mb, now)
+				}
+			}
+			continue
+		case plainudp.FrameHARQNack:
+			if c.fecSend != nil {
+				if genID, missing, ok := plainudp.ParseHARQNackFrame(fr.Body); ok {
+					for _, rf := range c.fecSend.HandleHARQNack(genID, missing, now) {
+						if wire, werr := c.codec.EncodeFrame(plainudp.DirClientToServer, c.sessionID, rf, now); werr == nil {
+							_ = c.sendWire(wire, c.currentServerAddr())
+						}
+					}
+				}
+			}
+			continue
+		case plainudp.FrameFECData, plainudp.FrameFECRepair:
+			if c.fecRecv == nil {
+				continue
+			}
+			sym, serr := plainudp.ParseFECFrame(fr.Body)
+			if serr != nil {
+				continue
+			}
+			deliveries, derr := c.fecRecv.PushSymbol(sym, fr.FrameType == plainudp.FrameFECRepair, now)
+			if derr != nil || len(deliveries) == 0 {
+				continue
+			}
+			var firstTarget string
+			var firstPayload []byte
+			hasFirst := false
+			for _, body := range deliveries {
+				if !hasFirst {
+					if tAddr, pLoad, ierr := plainudp.DecodeInnerBody(body); ierr == nil {
+						firstTarget, firstPayload = tAddr, pLoad
+						hasFirst = true
+					}
+				} else {
+					c.pendingMu.Lock()
+					if len(c.pendingRead) < 128 {
+						c.pendingRead = append(c.pendingRead, body)
+					}
+					c.pendingMu.Unlock()
+				}
+			}
+			if !hasFirst {
+				continue
+			}
+			return copy(p, firstPayload), parseUDPAddr(firstTarget), nil
 		case plainudp.FrameCalibReply:
 			if pid, ok := plainudp.ParseCalibReply(fr.Body); ok {
 				c.calibMu.Lock()
@@ -447,6 +562,27 @@ func (c *plainUDPConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 	c.sizingMu.RLock()
 	cfg := c.sizingCfg
 	c.sizingMu.RUnlock()
+
+	if c.fecSend != nil {
+		inner, ierr := plainudp.EncodeInnerBody(address, p)
+		if ierr == nil {
+			if dataFrame, repairFrames, usedFEC := c.fecSend.WrapData(inner, now); usedFEC {
+				wire, werr := c.codec.EncodeFrame(plainudp.DirClientToServer, c.sessionID, dataFrame, now)
+				if werr != nil {
+					return 0, werr
+				}
+				if err := c.sendWire(wire, dst); err != nil {
+					return 0, err
+				}
+				for _, rf := range repairFrames {
+					if rw, rerr := c.codec.EncodeFrame(plainudp.DirClientToServer, c.sessionID, rf, now); rerr == nil {
+						_ = c.sendWire(rw, dst)
+					}
+				}
+				return len(p), nil
+			}
+		}
+	}
 
 	if cfg.Window.Active() || c.opts.Calibrate || c.opts.QUICLook {
 		pkts, err := c.codec.EncodePacketShaped(plainudp.DirClientToServer, c.sessionID, address, p, now, cfg)

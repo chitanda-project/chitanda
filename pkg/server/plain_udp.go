@@ -263,6 +263,8 @@ func (s *PlainUDPServer) Serve(ctx context.Context) error {
 	defer stopRead()
 	cleanerDone := make(chan struct{})
 	go func() { defer close(cleanerDone); s.cleaner(ctx) }()
+	fecDone := make(chan struct{})
+	go func() { defer close(fecDone); s.runFECMaintenance(ctx) }()
 	defer func() {
 		s.closed.Store(true)
 		s.cancel()
@@ -277,6 +279,7 @@ func (s *PlainUDPServer) Serve(ctx context.Context) error {
 		s.closeSessions()
 		s.upstreamWg.Wait()
 		<-cleanerDone
+		<-fecDone
 		close(s.done)
 	}()
 
@@ -348,6 +351,11 @@ func (s *PlainUDPServer) Serve(ctx context.Context) error {
 		if len(reply) > 0 {
 			_, _ = s.conn.WriteToUDP(reply, clientAddr)
 		}
+		if matchedAny && userIndex < len(s.wrappedCodecs) {
+			for _, extra := range s.wrappedCodecs[userIndex].DrainSessionReplies(sessionID) {
+				_, _ = s.conn.WriteToUDP(extra, clientAddr)
+			}
+		}
 		if handled {
 			s.inFlightMem.Add(-cost)
 			continue
@@ -370,6 +378,31 @@ func (s *PlainUDPServer) Serve(ctx context.Context) error {
 		default:
 			// Drop under burst pressure without retaining the decoded payload.
 			s.inFlightMem.Add(-cost)
+		}
+		if matchedAny && userIndex < len(s.wrappedCodecs) {
+			recTargets, recPayloads := s.wrappedCodecs[userIndex].DrainSessionRecovered(sessionID)
+			for ri := range recTargets {
+				rcost := plainUDPTaskMemoryCost(len(recPayloads[ri]))
+				if s.inFlightMem.Add(rcost) > s.maxMemBudget {
+					s.inFlightMem.Add(-rcost)
+					continue
+				}
+				rtask := udpTask{
+					userIndex:  userIndex,
+					sessionID:  sessionID,
+					clientAddr: clientAddr,
+					targetAddr: recTargets[ri],
+					payload:    recPayloads[ri],
+					memoryCost: rcost,
+					seq:        seq,
+					timestamp:  timestamp,
+				}
+				select {
+				case s.workers[workerIdx] <- rtask:
+				default:
+					s.inFlightMem.Add(-rcost)
+				}
+			}
 		}
 	}
 
@@ -580,18 +613,20 @@ func (s *PlainUDPServer) listenICMPUpstream(ctx context.Context, session *plainU
 		}
 
 		session.lastActive.Store(time.Now().Unix())
-		var encrypted []byte
-		if session.wrapped != nil {
-			encrypted, err = session.wrapped.EncodeServerPacketForSession(session.sessionID, targetAddr, payload, time.Now())
-		} else {
-			encrypted, err = session.codec.EncodePacket(nil, plainudp.DirServerToClient, session.sessionID, targetAddr, payload, time.Now())
-		}
-		if err != nil {
-			continue
-		}
-
 		clientAddr := session.clientAddr.Load()
-		if clientAddr != nil {
+		if session.wrapped != nil {
+			pkts, perr := session.wrapped.EncodeServerPacketsForSession(session.sessionID, targetAddr, payload, time.Now())
+			if perr != nil || clientAddr == nil {
+				continue
+			}
+			for _, encrypted := range pkts {
+				_, _ = s.conn.WriteToUDP(encrypted, clientAddr)
+			}
+		} else {
+			encrypted, perr := session.codec.EncodePacket(nil, plainudp.DirServerToClient, session.sessionID, targetAddr, payload, time.Now())
+			if perr != nil || clientAddr == nil {
+				continue
+			}
 			_, _ = s.conn.WriteToUDP(encrypted, clientAddr)
 		}
 	}
@@ -616,19 +651,48 @@ func (s *PlainUDPServer) listenUpstream(ctx context.Context, session *plainUDPSe
 		}
 
 		session.lastActive.Store(time.Now().Unix())
-		var encrypted []byte
-		if session.wrapped != nil {
-			encrypted, err = session.wrapped.EncodeServerPacketForSession(session.sessionID, targetAddr, buf[:n], time.Now())
-		} else {
-			encrypted, err = session.codec.EncodePacket(nil, plainudp.DirServerToClient, session.sessionID, targetAddr, buf[:n], time.Now())
-		}
-		if err != nil {
-			continue
-		}
-
 		clientAddr := session.clientAddr.Load()
-		if clientAddr != nil {
+		if session.wrapped != nil {
+			pkts, perr := session.wrapped.EncodeServerPacketsForSession(session.sessionID, targetAddr, buf[:n], time.Now())
+			if perr != nil || clientAddr == nil {
+				continue
+			}
+			for _, encrypted := range pkts {
+				_, _ = s.conn.WriteToUDP(encrypted, clientAddr)
+			}
+		} else {
+			encrypted, perr := session.codec.EncodePacket(nil, plainudp.DirServerToClient, session.sessionID, targetAddr, buf[:n], time.Now())
+			if perr != nil || clientAddr == nil {
+				continue
+			}
 			_, _ = s.conn.WriteToUDP(encrypted, clientAddr)
+		}
+	}
+}
+
+func (s *PlainUDPServer) runFECMaintenance(ctx context.Context) {
+	ticker := time.NewTicker(15 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-ticker.C:
+			for ui, wc := range s.wrappedCodecs {
+				if wc == nil {
+					continue
+				}
+				flushed := wc.FlushIdleFEC(now)
+				for sid, pkts := range flushed {
+					if v, ok := s.sessions.Load(plainUDPSessionKey{userIndex: ui, sessionID: sid}); ok {
+						if addr := v.(*plainUDPSession).clientAddr.Load(); addr != nil {
+							for _, wire := range pkts {
+								_, _ = s.conn.WriteToUDP(wire, addr)
+							}
+						}
+					}
+				}
+			}
 		}
 	}
 }

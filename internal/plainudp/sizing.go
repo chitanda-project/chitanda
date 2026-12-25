@@ -194,6 +194,12 @@ func (c *Codec) nextFragID() uint32 {
 	return globalFragCounter.Add(1)
 }
 
+// EncodeFrame encrypts an arbitrary Wire v3 inner frame body (e.g. FrameFECData,
+// FrameFECRepair, FrameHARQNack, FrameLossReport) inside the AEAD envelope.
+func (c *Codec) EncodeFrame(dir Direction, sessionID uint64, innerBody []byte, now time.Time) ([]byte, error) {
+	return c.encodeRawPlaintext(nil, dir, sessionID, innerBody, now)
+}
+
 // encodeRawPlaintext encrypts an arbitrary inner body (v2 or v3 frame) inside
 // the standard plainudp AEAD envelope.
 func (c *Codec) encodeRawPlaintext(dst []byte, dir Direction, sessionID uint64, innerBody []byte, now time.Time) ([]byte, error) {
