@@ -300,7 +300,7 @@ jobs:
           draft: false
           prerelease: false
           make_latest: false
-          clobber: true
+          overwrite_files: true
 
       - name: Update Mihomo version.txt in main branch
         if: steps.upstream_check.outputs.should_build == 'true'

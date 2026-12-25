@@ -273,7 +273,7 @@ jobs:
           draft: false
           prerelease: true
           make_latest: false
-          clobber: true
+          overwrite_files: true
 
       - name: Update Alpha commit record in main branch
         if: steps.upstream_check.outputs.should_build == 'true'
