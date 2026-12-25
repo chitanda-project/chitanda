@@ -108,6 +108,11 @@
     {{template "form/chitanda"}}
 </template>
 
+<!-- tsubasa -->
+<template v-if="inbound.protocol === Protocols.TSUBASA">
+    {{template "form/tsubasa"}}
+</template>
+
 <!-- stream settings -->
 <template v-if="inbound.canEnableStream()">
     {{template "form/streamSettings"}}

@@ -64,6 +64,10 @@ class DBInbound {
         return this.protocol === Protocols.CHITANDA;
     }
 
+    get isTsubasa() {
+        return this.protocol === Protocols.TSUBASA;
+    }
+
     get chitandaTransport() {
         if (!this.isChitanda) return '';
         try {
@@ -136,6 +140,7 @@ class DBInbound {
             case Protocols.VLESS:
             case Protocols.TROJAN:
             case Protocols.CHITANDA:
+            case Protocols.TSUBASA:
                 return true;
             case Protocols.SHADOWSOCKS:
                 return this.toInbound().isSSMultiUser;
@@ -151,6 +156,7 @@ class DBInbound {
             case Protocols.TROJAN:
             case Protocols.SHADOWSOCKS:
             case Protocols.CHITANDA:
+            case Protocols.TSUBASA:
                 return true;
             default:
                 return false;

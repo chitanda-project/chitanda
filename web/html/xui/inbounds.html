@@ -1055,6 +1055,7 @@
                     case Protocols.TROJAN:
                     case Protocols.SHADOWSOCKS:
                     case Protocols.CHITANDA:
+                    case Protocols.TSUBASA:
                         return clients.findIndex(item => item.password === client.password && item.email === client.email);
                     default: return clients.findIndex(item => item.id === client.id && item.email === client.email);
                 }
@@ -1119,6 +1120,7 @@
                 switch (protocol) {
                     case Protocols.TROJAN: return client.password;
                     case Protocols.CHITANDA: return client.password;
+                    case Protocols.TSUBASA: return client.password;
                     case Protocols.SHADOWSOCKS: return client.email;
                     default: return client.id;
                 }

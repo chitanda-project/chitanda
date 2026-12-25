@@ -165,6 +165,8 @@ func (s *SubService) getLink(inbound *model.Inbound, email string) string {
 		return s.genShadowsocksLink(inbound, email)
 	case "chitanda":
 		return s.genChitandaLink(inbound, email)
+	case "tsubasa":
+		return s.genTsubasaLink(inbound, email)
 	}
 	return ""
 }
@@ -258,6 +260,52 @@ func (s *SubService) genChitandaLink(inbound *model.Inbound, email string) strin
 	}
 	link += "#" + url.QueryEscape(remark)
 	return link
+}
+
+func (s *SubService) genTsubasaLink(inbound *model.Inbound, email string) string {
+	settings := map[string]interface{}{}
+	json.Unmarshal([]byte(inbound.Settings), &settings)
+	pwd := ""
+	clients, _ := s.inboundService.GetClients(inbound)
+	for _, client := range clients {
+		if client.Email == email {
+			pwd = client.Password
+			break
+		}
+	}
+	if pwd == "" && len(clients) > 0 {
+		pwd = clients[0].Password
+	}
+	if pwd == "" {
+		pwd, _ = settings["password"].(string)
+	}
+	remark := s.genRemark(inbound, email, "")
+	if remark == "" {
+		remark = inbound.Remark
+		if remark == "" {
+			remark = "Tsubasa"
+		}
+	}
+	params := []string{}
+	if look, ok := settings["look"].(string); ok && strings.TrimSpace(look) != "" {
+		params = append(params, "look="+url.QueryEscape(strings.TrimSpace(look)))
+		if strings.EqualFold(strings.TrimSpace(look), "quic") {
+			if lt, ok := settings["look_target"].(string); ok && strings.TrimSpace(lt) != "" {
+				params = append(params, "look_name="+url.QueryEscape(strings.TrimSpace(lt)))
+			}
+		}
+	}
+	fecVal := "1"
+	if fec, ok := settings["fec"].(bool); ok && !fec {
+		fecVal = "0"
+	}
+	harqVal := "1"
+	if harq, ok := settings["harq"].(bool); ok && !harq {
+		harqVal = "0"
+	}
+	params = append(params, "fec="+fecVal, "harq="+harqVal)
+	return fmt.Sprintf("tsubasa://%s@%s:%d?%s#%s",
+		url.QueryEscape(pwd), s.address, inbound.Port, strings.Join(params, "&"), url.QueryEscape(remark))
 }
 
 func (s *SubService) genVmessLink(inbound *model.Inbound, email string) string {

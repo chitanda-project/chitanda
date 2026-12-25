@@ -9,7 +9,8 @@ const Protocols = {
     Socks: "socks",
     HTTP: "http",
     Wireguard: "wireguard",
-    Chitanda: "chitanda"
+    Chitanda: "chitanda",
+    Tsubasa: "tsubasa"
 };
 
 const SSMethods = {
@@ -650,6 +651,8 @@ class Outbound extends CommonClass {
                 return this.fromParamLink(link);
             case Protocols.Chitanda:
                 return this.fromChitandaLink(link);
+            case Protocols.Tsubasa:
+                return this.fromTsubasaLink(link);
             default:
                 return null;
         }
@@ -701,6 +704,28 @@ class Outbound extends CommonClass {
             return new Outbound(remark, Protocols.Chitanda, settings);
         } catch (e) {
             console.error('Failed to parse chitanda link', e);
+            return null;
+        }
+    }
+
+    static fromTsubasaLink(link) {
+        try {
+            const url = new URL(link);
+            const password = decodeURIComponent(url.username || '');
+            const server = url.hostname + (url.port ? ':' + url.port : '');
+            const look = url.searchParams.get('look') ?? 'quic';
+            const lookName = url.searchParams.get('look_name') || url.searchParams.get('look-name') || url.searchParams.get('sni') || '';
+            const fec = url.searchParams.get('fec') !== '0' && url.searchParams.get('fec') !== 'false';
+            const harq = url.searchParams.get('harq') !== '0' && url.searchParams.get('harq') !== 'false';
+            const paths = Math.min(4, Math.max(1, parseInt(url.searchParams.get('paths') || '1') || 1));
+            let remark = decodeURIComponent(url.hash ? url.hash.substring(1) : '');
+            if (!remark) {
+                remark = 'out-tsubasa-' + (url.port || '40000');
+            }
+            const settings = new Outbound.TsubasaSettings(server, password, look, lookName, fec, harq, paths);
+            return new Outbound(remark, Protocols.Tsubasa, settings);
+        } catch (e) {
+            console.error('Failed to parse tsubasa link', e);
             return null;
         }
     }
@@ -855,6 +880,7 @@ Outbound.Settings = class extends CommonClass {
             case Protocols.HTTP: return new Outbound.HttpSettings();
             case Protocols.Wireguard: return new Outbound.WireguardSettings();
             case Protocols.Chitanda: return new Outbound.ChitandaSettings();
+            case Protocols.Tsubasa: return new Outbound.TsubasaSettings();
             default: return null;
         }
     }
@@ -872,6 +898,7 @@ Outbound.Settings = class extends CommonClass {
             case Protocols.HTTP: return Outbound.HttpSettings.fromJson(json);
             case Protocols.Wireguard: return Outbound.WireguardSettings.fromJson(json);
             case Protocols.Chitanda: return Outbound.ChitandaSettings.fromJson(json);
+            case Protocols.Tsubasa: return Outbound.TsubasaSettings.fromJson(json);
             default: return null;
         }
     }
@@ -1282,5 +1309,50 @@ Outbound.ChitandaSettings = class extends CommonClass {
             look_name: (this.quic_look && this.look_name) ? this.look_name : undefined,
             cipher: this.cipher || undefined,
         };
+    }
+};
+
+Outbound.TsubasaSettings = class extends CommonClass {
+    constructor(server='', password='', look='quic', look_name='cloudflare.com', fec=true, harq=true, paths=1) {
+        super();
+        this.server = server;
+        this.password = password || (typeof RandomUtil !== 'undefined' ? RandomUtil.randomSeq(24) : '');
+        this.look = look;
+        this.look_name = look_name;
+        this.fec = fec !== false;
+        this.harq = harq !== false;
+        this.paths = Number(paths) || 1;
+    }
+
+    static fromJson(json={}) {
+        return new Outbound.TsubasaSettings(
+            json.server ?? '',
+            json.password ?? json.psk ?? '',
+            json.look ?? 'quic',
+            json.look_name ?? json.sni ?? '',
+            json.fec !== false,
+            json.harq !== false,
+            json.paths ?? 1
+        );
+    }
+
+    toJson() {
+        const result = {
+            server: this.server,
+            password: this.password,
+            fec: this.fec !== false,
+            harq: this.fec !== false && this.harq !== false,
+        };
+        if (this.look) {
+            result.look = this.look;
+            if (this.look === 'quic' && this.look_name) {
+                result.look_name = this.look_name;
+            }
+        }
+        const paths = Number(this.paths);
+        if (Number.isInteger(paths) && paths > 1) {
+            result.paths = Math.min(4, paths);
+        }
+        return result;
     }
 };

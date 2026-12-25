@@ -8,6 +8,7 @@ const Protocols = {
     HTTP: 'http',
     WIREGUARD: 'wireguard',
     CHITANDA: 'chitanda',
+    TSUBASA: 'tsubasa',
 };
 
 const SSMethods = {
@@ -1200,6 +1201,7 @@ class Inbound extends XrayCommonClass {
             case Protocols.TROJAN: return this.settings.trojans;
             case Protocols.SHADOWSOCKS: return this.isSSMultiUser ? this.settings.shadowsockses : null;
             case Protocols.CHITANDA: return this.settings ? this.settings.chitandas : null;
+            case Protocols.TSUBASA: return this.settings ? this.settings.tsubasas : null;
             default: return null;
         }
     }
@@ -1219,6 +1221,9 @@ class Inbound extends XrayCommonClass {
             } else {
                 this.stream.security = 'none';
             }
+        } else if (protocol === Protocols.TSUBASA) {
+            this.stream.security = 'none';
+            this.stream.network = 'udp';
         }
     }
 
@@ -1237,6 +1242,9 @@ class Inbound extends XrayCommonClass {
     get network() {
         if (this.protocol === Protocols.CHITANDA) {
             return (this.settings && this.settings.transport) || 'h2';
+        }
+        if (this.protocol === Protocols.TSUBASA) {
+            return 'udp';
         }
         return this.stream.network;
     }
@@ -1371,6 +1379,9 @@ class Inbound extends XrayCommonClass {
     canEnableTls() {
         if (this.protocol === Protocols.CHITANDA) {
             return this.settings && this.settings.transport !== 'h1' && this.settings.transport !== 'stream';
+        }
+        if (this.protocol === Protocols.TSUBASA) {
+            return false;
         }
         if(![Protocols.VMESS, Protocols.VLESS, Protocols.TROJAN, Protocols.SHADOWSOCKS].includes(this.protocol)) return false;
         return ["tcp", "ws", "http", "quic", "grpc", "httpupgrade" , "splithttp"].includes(this.network);
@@ -1861,6 +1872,29 @@ class Inbound extends XrayCommonClass {
         return link;
     }
 
+    genTsubasaLink(address='', port=this.port, remark='', clientPassword='') {
+        let pwd = clientPassword;
+        if (!pwd && this.settings) {
+            if (this.settings.tsubasas && this.settings.tsubasas[0] && this.settings.tsubasas[0].password) {
+                pwd = this.settings.tsubasas[0].password;
+            } else if (this.settings.password) {
+                pwd = this.settings.password;
+            }
+        }
+        const name = encodeURIComponent(remark || 'Tsubasa');
+        let link = `tsubasa://${encodeURIComponent(pwd || '')}@${address}:${port}?`;
+        const params = [];
+        if (this.settings && this.settings.look) {
+            params.push(`look=${encodeURIComponent(this.settings.look)}`);
+            if (this.settings.look === 'quic' && this.settings.look_target) {
+                params.push(`look_name=${encodeURIComponent(this.settings.look_target)}`);
+            }
+        }
+        params.push(`fec=${this.settings && this.settings.fec === false ? '0' : '1'}`);
+        params.push(`harq=${this.settings && this.settings.harq === false ? '0' : '1'}`);
+        return `${link}${params.join('&')}#${name}`;
+    }
+
     genLink(address='', port=this.port, forceTls='same', remark='', client) {
         switch (this.protocol) {
             case Protocols.VMESS:
@@ -1873,6 +1907,8 @@ class Inbound extends XrayCommonClass {
                 return this.genTrojanLink(address, port, forceTls, remark, client.password);
             case Protocols.CHITANDA:
                 return this.genChitandaLink(address, port, remark, client ? client.password : '');
+            case Protocols.TSUBASA:
+                return this.genTsubasaLink(address, port, remark, client ? client.password : '');
             default: return '';
         }
     }
@@ -1986,6 +2022,7 @@ Inbound.Settings = class extends XrayCommonClass {
             case Protocols.HTTP: return new Inbound.HttpSettings(protocol);            
             case Protocols.WIREGUARD: return new Inbound.WireguardSettings(protocol);
             case Protocols.CHITANDA: return new Inbound.ChitandaSettings(protocol);
+            case Protocols.TSUBASA: return new Inbound.TsubasaSettings(protocol);
             default: return null;
         }
     }
@@ -2001,6 +2038,7 @@ Inbound.Settings = class extends XrayCommonClass {
             case Protocols.HTTP: return Inbound.HttpSettings.fromJson(json);
             case Protocols.WIREGUARD: return Inbound.WireguardSettings.fromJson(json);
             case Protocols.CHITANDA: return Inbound.ChitandaSettings.fromJson(json);
+            case Protocols.TSUBASA: return Inbound.TsubasaSettings.fromJson(json);
             default: return null;
         }
     }
@@ -2187,6 +2225,159 @@ Inbound.ChitandaSettings.Client = class extends XrayCommonClass {
             return null;
         }
         if (this.expiryTime < 0){
+            return this.expiryTime / -86400000;
+        }
+        return moment(this.expiryTime);
+    }
+
+    set _expiryTime(t) {
+        if (t == null || t === "") {
+            this.expiryTime = 0;
+        } else {
+            this.expiryTime = t.valueOf();
+        }
+    }
+
+    get _totalGB() {
+        return toFixed(this.totalGB / ONE_GB, 2);
+    }
+
+    set _totalGB(gb) {
+        this.totalGB = toFixed(gb * ONE_GB, 0);
+    }
+};
+
+Inbound.TsubasaSettings = class extends Inbound.Settings {
+    constructor(protocol,
+                tsubasas=[new Inbound.TsubasaSettings.Client()],
+                password='',
+                look='quic',
+                look_target='',
+                fec=true,
+                harq=true) {
+        super(protocol);
+        this.tsubasas = tsubasas;
+        this.password = password || (this.tsubasas && this.tsubasas[0] ? this.tsubasas[0].password : RandomUtil.randomSeq(24));
+        this.look = look;
+        this.look_target = look_target;
+        this.fec = fec !== false;
+        this.harq = harq !== false;
+    }
+
+    indexOfClientById(id) {
+        return this.tsubasas.findIndex(client => client.password === id || client.email === id || client.id === id);
+    }
+
+    addClient(client) {
+        if (this.indexOfClientById(client.password) >= 0) {
+            return false;
+        }
+        this.tsubasas.push(client);
+    }
+
+    delClient(client) {
+        const i = this.indexOfClientById(client.password);
+        if (i >= 0) {
+            this.tsubasas.splice(i, 1);
+        }
+    }
+
+    static fromJson(json = {}) {
+        let clients = [];
+        if (json.clients && Array.isArray(json.clients) && json.clients.length > 0) {
+            clients = json.clients.map(client => Inbound.TsubasaSettings.Client.fromJson(client));
+        } else if (json.users && Array.isArray(json.users) && json.users.length > 0) {
+            clients = json.users.map(user => Inbound.TsubasaSettings.Client.fromJson({
+                password: user.password || user.psk,
+                email: user.email,
+            }));
+        } else {
+            clients = [new Inbound.TsubasaSettings.Client(json.password || RandomUtil.randomSeq(24))];
+        }
+        return new Inbound.TsubasaSettings(
+            Protocols.TSUBASA,
+            clients,
+            json.password || (clients[0] ? clients[0].password : ''),
+            json.look ?? 'quic',
+            json.look_target || '',
+            json.fec !== false,
+            json.harq !== false,
+        );
+    }
+
+    toJson() {
+        const result = {
+            clients: Inbound.TsubasaSettings.toJsonArray(this.tsubasas),
+            password: (this.tsubasas && this.tsubasas[0]) ? this.tsubasas[0].password : (this.password || ''),
+            fec: this.fec !== false,
+            harq: this.fec !== false && this.harq !== false,
+        };
+        if (this.look) {
+            result.look = this.look;
+            if (this.look === 'quic' && this.look_target) {
+                result.look_target = this.look_target;
+            }
+        }
+        return result;
+    }
+};
+
+Inbound.TsubasaSettings.Client = class extends XrayCommonClass {
+    constructor(password=RandomUtil.randomSeq(24), flow='', email=RandomUtil.randomLowerAndNum(8), limitIp=0, totalGB=0, expiryTime=0, enable=true, tgId='', subId=RandomUtil.randomLowerAndNum(16), reset=0) {
+        super();
+        this.id = RandomUtil.randomUUID();
+        this.password = password;
+        this.flow = flow;
+        this.email = email;
+        this.limitIp = limitIp;
+        this.totalGB = totalGB;
+        this.expiryTime = expiryTime;
+        this.enable = enable;
+        this.tgId = tgId;
+        this.subId = subId;
+        this.reset = reset;
+    }
+
+    toJson() {
+        return {
+            id: this.id,
+            password: this.password,
+            flow: this.flow,
+            email: this.email,
+            limitIp: this.limitIp,
+            totalGB: this.totalGB,
+            expiryTime: this.expiryTime,
+            enable: this.enable,
+            tgId: this.tgId,
+            subId: this.subId,
+            reset: this.reset,
+        };
+    }
+
+    static fromJson(json = {}) {
+        const client = new Inbound.TsubasaSettings.Client(
+            json.password || json.psk || RandomUtil.randomSeq(24),
+            json.flow || '',
+            json.email || RandomUtil.randomLowerAndNum(8),
+            json.limitIp || 0,
+            json.totalGB || 0,
+            json.expiryTime || 0,
+            json.enable ?? true,
+            json.tgId || '',
+            json.subId || RandomUtil.randomLowerAndNum(16),
+            json.reset || 0,
+        );
+        if (json.id) {
+            client.id = json.id;
+        }
+        return client;
+    }
+
+    get _expiryTime() {
+        if (this.expiryTime === 0 || this.expiryTime === "") {
+            return null;
+        }
+        if (this.expiryTime < 0) {
             return this.expiryTime / -86400000;
         }
         return moment(this.expiryTime);

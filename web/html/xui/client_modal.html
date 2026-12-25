@@ -56,6 +56,7 @@
             switch (protocol) {
                 case Protocols.TROJAN: return client.password;
                 case Protocols.CHITANDA: return client.password;
+                case Protocols.TSUBASA: return client.password;
                 case Protocols.SHADOWSOCKS: return client.email;
                 default: return client.id;
             }
@@ -67,6 +68,7 @@
                 case Protocols.TROJAN: return clients.push(new Inbound.TrojanSettings.Trojan());
                 case Protocols.SHADOWSOCKS: return clients.push(new Inbound.ShadowsocksSettings.Shadowsocks(clients[0].method));
                 case Protocols.CHITANDA: return clients.push(new Inbound.ChitandaSettings.Client());
+                case Protocols.TSUBASA: return clients.push(new Inbound.TsubasaSettings.Client());
                 default: return null;
             }
         },

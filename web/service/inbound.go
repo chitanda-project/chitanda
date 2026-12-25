@@ -85,10 +85,14 @@ func (s *InboundService) GetClients(inbound *model.Inbound) ([]model.Client, err
 
 	clients := settings["clients"]
 	if clients == nil {
-		if inbound.Protocol == "chitanda" {
+		if inbound.Protocol == "chitanda" || inbound.Protocol == "tsubasa" {
 			var rawSettings map[string]interface{}
 			if err := json.Unmarshal([]byte(inbound.Settings), &rawSettings); err == nil {
-				if psk, ok := rawSettings["psk"].(string); ok && psk != "" {
+				key := "psk"
+				if inbound.Protocol == "tsubasa" {
+					key = "password"
+				}
+				if psk, ok := rawSettings[key].(string); ok && psk != "" {
 					return []model.Client{
 						{
 							Password: psk,
@@ -195,7 +199,7 @@ func (s *InboundService) AddInbound(inbound *model.Inbound) (*model.Inbound, boo
 
 	// Secure client ID
 	for _, client := range clients {
-		if inbound.Protocol == "trojan" || inbound.Protocol == "chitanda" {
+		if inbound.Protocol == "trojan" || inbound.Protocol == "chitanda" || inbound.Protocol == "tsubasa" {
 			if client.Password == "" {
 				return inbound, false, common.NewError("empty client ID")
 			}
@@ -453,7 +457,7 @@ func (s *InboundService) AddInboundClient(data *model.Inbound) (bool, error) {
 
 	// Secure client ID
 	for _, client := range clients {
-		if oldInbound.Protocol == "trojan" || oldInbound.Protocol == "chitanda" {
+		if oldInbound.Protocol == "trojan" || oldInbound.Protocol == "chitanda" || oldInbound.Protocol == "tsubasa" {
 			if client.Password == "" {
 				return false, common.NewError("empty client ID")
 			}
@@ -544,7 +548,7 @@ func (s *InboundService) DelInboundClient(inboundId int, clientId string) (bool,
 
 	email := ""
 	client_key := "id"
-	if oldInbound.Protocol == "trojan" || oldInbound.Protocol == "chitanda" {
+	if oldInbound.Protocol == "trojan" || oldInbound.Protocol == "chitanda" || oldInbound.Protocol == "tsubasa" {
 		client_key = "password"
 	}
 	if oldInbound.Protocol == "shadowsocks" {
@@ -639,7 +643,7 @@ func (s *InboundService) UpdateInboundClient(data *model.Inbound, clientId strin
 	clientIndex := -1
 	for index, oldClient := range oldClients {
 		oldClientId := ""
-		if oldInbound.Protocol == "trojan" || oldInbound.Protocol == "chitanda" {
+		if oldInbound.Protocol == "trojan" || oldInbound.Protocol == "chitanda" || oldInbound.Protocol == "tsubasa" {
 			oldClientId = oldClient.Password
 			newClientId = clients[0].Password
 		} else if oldInbound.Protocol == "shadowsocks" {
@@ -1240,7 +1244,7 @@ func (s *InboundService) SetClientTelegramUserID(trafficId int, tgId int64) (boo
 
 	for _, oldClient := range oldClients {
 		if oldClient.Email == clientEmail {
-			if inbound.Protocol == "trojan" || inbound.Protocol == "chitanda" {
+			if inbound.Protocol == "trojan" || inbound.Protocol == "chitanda" || inbound.Protocol == "tsubasa" {
 				clientId = oldClient.Password
 			} else if inbound.Protocol == "shadowsocks" {
 				clientId = oldClient.Email
@@ -1324,7 +1328,7 @@ func (s *InboundService) ToggleClientEnableByEmail(clientEmail string) (bool, bo
 
 	for _, oldClient := range oldClients {
 		if oldClient.Email == clientEmail {
-			if inbound.Protocol == "trojan" || inbound.Protocol == "chitanda" {
+			if inbound.Protocol == "trojan" || inbound.Protocol == "chitanda" || inbound.Protocol == "tsubasa" {
 				clientId = oldClient.Password
 			} else if inbound.Protocol == "shadowsocks" {
 				clientId = oldClient.Email
@@ -1387,7 +1391,7 @@ func (s *InboundService) ResetClientIpLimitByEmail(clientEmail string, count int
 
 	for _, oldClient := range oldClients {
 		if oldClient.Email == clientEmail {
-			if inbound.Protocol == "trojan" || inbound.Protocol == "chitanda" {
+			if inbound.Protocol == "trojan" || inbound.Protocol == "chitanda" || inbound.Protocol == "tsubasa" {
 				clientId = oldClient.Password
 			} else if inbound.Protocol == "shadowsocks" {
 				clientId = oldClient.Email
@@ -1444,7 +1448,7 @@ func (s *InboundService) ResetClientExpiryTimeByEmail(clientEmail string, expiry
 
 	for _, oldClient := range oldClients {
 		if oldClient.Email == clientEmail {
-			if inbound.Protocol == "trojan" || inbound.Protocol == "chitanda" {
+			if inbound.Protocol == "trojan" || inbound.Protocol == "chitanda" || inbound.Protocol == "tsubasa" {
 				clientId = oldClient.Password
 			} else if inbound.Protocol == "shadowsocks" {
 				clientId = oldClient.Email
@@ -1504,7 +1508,7 @@ func (s *InboundService) ResetClientTrafficLimitByEmail(clientEmail string, tota
 
 	for _, oldClient := range oldClients {
 		if oldClient.Email == clientEmail {
-			if inbound.Protocol == "trojan" || inbound.Protocol == "chitanda" {
+			if inbound.Protocol == "trojan" || inbound.Protocol == "chitanda" || inbound.Protocol == "tsubasa" {
 				clientId = oldClient.Password
 			} else if inbound.Protocol == "shadowsocks" {
 				clientId = oldClient.Email
@@ -1898,7 +1902,7 @@ func (s *InboundService) MigrationRequirements() {
 
 	// Fix inbounds based problems
 	var inbounds []*model.Inbound
-	err = tx.Model(model.Inbound{}).Where("protocol IN (?)", []string{"vmess", "vless", "trojan", "chitanda"}).Find(&inbounds).Error
+	err = tx.Model(model.Inbound{}).Where("protocol IN (?)", []string{"vmess", "vless", "trojan", "chitanda", "tsubasa"}).Find(&inbounds).Error
 	if err != nil && err != gorm.ErrRecordNotFound {
 		return
 	}

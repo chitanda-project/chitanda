@@ -1,0 +1,41 @@
+{{define "form/tsubasa"}}
+<a-collapse activeKey="0" v-for="(client, index) in inbound.settings.tsubasas.slice(0,1)" v-if="!isEdit">
+  <a-collapse-panel header='{{ i18n "pages.inbounds.client" }}'>
+    {{template "form/client"}}
+  </a-collapse-panel>
+</a-collapse>
+<a-collapse v-else>
+  <a-collapse-panel :header="'{{ i18n "pages.client.clientCount"}} : ' + (inbound.settings.tsubasas ? inbound.settings.tsubasas.length : 0)">
+    <table width="100%">
+      <tr class="client-table-header">
+        <th>{{ i18n "pages.inbounds.email" }}</th>
+        <th>Password</th>
+      </tr>
+      <tr v-for="(client, index) in inbound.settings.tsubasas" :class="index % 2 == 1 ? 'client-table-odd-row' : ''">
+        <td>[[ client.email ]]</td>
+        <td>[[ client.password ]]</td>
+      </tr>
+    </table>
+  </a-collapse-panel>
+</a-collapse>
+<a-form :colon="false" :label-col="{ md: {span:8} }" :wrapper-col="{ md: {span:14} }">
+    <a-form-item label="伪装模式 (Look)">
+        <a-select v-model="inbound.settings.look" :dropdown-class-name="themeSwitcher.currentTheme">
+            <a-select-option value="quic">quic (Chrome QUIC 握手伪装 · 推荐)</a-select-option>
+            <a-select-option value="">关闭 (纯随机 / 无伪装)</a-select-option>
+        </a-select>
+    </a-form-item>
+    <a-form-item v-if="inbound.settings.look === 'quic'" label="伪装目标 (look_target)">
+        <a-input v-model.trim="inbound.settings.look_target" placeholder="如 cloudflare.com:443 或留空默认"></a-input>
+    </a-form-item>
+    <a-form-item label="自适应抗丢包与修复">
+        <a-space size="large">
+            <span><a-switch v-model="inbound.settings.fec" size="small"></a-switch> GF(256) FEC</span>
+            <span><a-switch v-model="inbound.settings.harq" :disabled="!inbound.settings.fec" size="small"></a-switch> HARQ 补包</span>
+        </a-space>
+    </a-form-item>
+    <a-form-item label="协议说明">
+        <a-alert message="Tsubasa 原生 UDP 协议：内置 BBR + 自适应 GF(256) FEC / HARQ，无需 SSL 证书。请确保防火墙放行对应 UDP 端口。" type="info" show-icon />
+    </a-form-item>
+</a-form>
+{{end}}

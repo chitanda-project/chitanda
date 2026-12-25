@@ -486,6 +486,10 @@
                     <template v-if="outbound.protocol === Protocols.Chitanda">
                       <a-tag style="margin:0;" color="blue">[[ outbound.settings?.transport || 'h2' ]]</a-tag>
                     </template>
+                    <template v-if="outbound.protocol === Protocols.Tsubasa">
+                      <a-tag style="margin:0;" color="blue">udp</a-tag>
+                      <a-tag style="margin:0;" v-if="outbound.settings?.look === 'quic'" color="green">quic-look</a-tag>
+                    </template>
                   </template>
                   <template slot="traffic" slot-scope="text, outbound, index">
                     <a-tag color="green">[[ findOutboundTraffic(outbound) ]]</a-tag>
@@ -1108,6 +1112,8 @@
                     case Protocols.Wireguard:
                         return o.settings.peers.map(peer => peer.endpoint);
                     case Protocols.Chitanda:
+                        return [o.settings?.server];
+                    case Protocols.Tsubasa:
                         return [o.settings?.server];
                     default:
                         return null;

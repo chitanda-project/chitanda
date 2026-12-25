@@ -15,7 +15,7 @@
         </template>
         <a-input v-model.trim="client.email"></a-input>
     </a-form-item>
-    <a-form-item v-if="inbound.protocol === Protocols.TROJAN || inbound.protocol === Protocols.SHADOWSOCKS || inbound.protocol === Protocols.CHITANDA">
+    <a-form-item v-if="inbound.protocol === Protocols.TROJAN || inbound.protocol === Protocols.SHADOWSOCKS || inbound.protocol === Protocols.CHITANDA || inbound.protocol === Protocols.TSUBASA">
         <template slot="label">
             <a-tooltip>
                 <template slot="title">
@@ -26,9 +26,10 @@
                 <a-icon v-if="inbound.protocol === Protocols.SHADOWSOCKS"@click="client.password = RandomUtil.randomShadowsocksPassword()" type="sync"></a-icon>
                 <a-icon v-if="inbound.protocol === Protocols.TROJAN" @click="client.password = RandomUtil.randomSeq(10)"type="sync"> </a-icon>
                 <a-icon v-if="inbound.protocol === Protocols.CHITANDA" @click="client.password = RandomUtil.randomSeq(32)" type="sync"></a-icon>
+                <a-icon v-if="inbound.protocol === Protocols.TSUBASA" @click="client.password = RandomUtil.randomSeq(24)" type="sync"></a-icon>
             </a-tooltip>
         </template>
-        <a-input v-model.trim="client.password" :placeholder="inbound.protocol === Protocols.CHITANDA ? 'PSK (>= 32 chars)' : ''"></a-input>
+        <a-input v-model.trim="client.password" :placeholder="inbound.protocol === Protocols.CHITANDA ? 'PSK (>= 32 chars)' : (inbound.protocol === Protocols.TSUBASA ? 'Tsubasa password' : '')"></a-input>
     </a-form-item>
     <a-form-item v-if="inbound.protocol === Protocols.VMESS || inbound.protocol === Protocols.VLESS">
         <template slot="label">

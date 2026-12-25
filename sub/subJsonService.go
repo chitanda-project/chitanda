@@ -185,6 +185,8 @@ func (s *SubJsonService) getConfig(inbound *model.Inbound, client model.Client, 
 			newOutbounds = append(newOutbounds, s.genServer(inbound, streamSettings, client))
 		case "chitanda":
 			newOutbounds = append(newOutbounds, s.genChitanda(inbound, streamSettings, client))
+		case "tsubasa":
+			newOutbounds = append(newOutbounds, s.genTsubasa(inbound, client))
 		}
 
 		newOutbounds = append(newOutbounds, s.defaultOutbounds...)
@@ -429,6 +431,54 @@ func (s *SubJsonService) genChitanda(inbound *model.Inbound, streamSettings json
 
 	result, _ := json.MarshalIndent(outbound, "", "  ")
 	return result
+}
+
+func (s *SubJsonService) genTsubasa(inbound *model.Inbound, client model.Client) json_util.RawMessage {
+	outbound := Outbound{}
+	var inboundSettings map[string]interface{}
+	json.Unmarshal([]byte(inbound.Settings), &inboundSettings)
+	pwd := client.Password
+	if pwd == "" {
+		pwd, _ = inboundSettings["password"].(string)
+	}
+	look, _ := inboundSettings["look"].(string)
+	look = strings.ToLower(strings.TrimSpace(look))
+	lookName := ""
+	if lt, ok := inboundSettings["look_target"].(string); ok && strings.TrimSpace(lt) != "" {
+		lookName = strings.TrimSpace(lt)
+		if host, _, err := net.SplitHostPort(lookName); err == nil && host != "" {
+			lookName = host
+		}
+	}
+	fec := true
+	if v, ok := inboundSettings["fec"].(bool); ok {
+		fec = v
+	}
+	harq := true
+	if v, ok := inboundSettings["harq"].(bool); ok {
+		harq = v
+	}
+	outbound.Protocol = "tsubasa"
+	outbound.Tag = "proxy"
+	outbound.Settings = TsubasaOutboundSetting{
+		Server:   fmt.Sprintf("%s:%d", inbound.Listen, inbound.Port),
+		Password: pwd,
+		Look:     look,
+		LookName: lookName,
+		FEC:      fec,
+		HARQ:     fec && harq,
+	}
+	result, _ := json.MarshalIndent(outbound, "", "  ")
+	return result
+}
+
+type TsubasaOutboundSetting struct {
+	Server   string `json:"server"`
+	Password string `json:"password"`
+	Look     string `json:"look,omitempty"`
+	LookName string `json:"look_name,omitempty"`
+	FEC      bool   `json:"fec"`
+	HARQ     bool   `json:"harq"`
 }
 
 type Outbound struct {

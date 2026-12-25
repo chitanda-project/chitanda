@@ -152,6 +152,25 @@ func (s *XrayService) GetXrayConfig() (*xray.Config, error) {
 				if qcc, ok := settings["quic_cc"].(string); !ok || strings.TrimSpace(qcc) == "" {
 					settings["quic_cc"] = "bbr"
 				}
+			} else if inbound.Protocol == "tsubasa" {
+				var tsubasaUsers []map[string]interface{}
+				for _, client := range final_clients {
+					c := client.(map[string]interface{})
+					pwd, _ := c["password"].(string)
+					email, _ := c["email"].(string)
+					if strings.TrimSpace(pwd) != "" {
+						tsubasaUsers = append(tsubasaUsers, map[string]interface{}{
+							"email":    email,
+							"password": pwd,
+							"level":    0,
+						})
+					}
+				}
+				delete(settings, "clients")
+				if len(tsubasaUsers) > 0 {
+					delete(settings, "password")
+					settings["users"] = tsubasaUsers
+				}
 			} else {
 				settings["clients"] = final_clients
 			}

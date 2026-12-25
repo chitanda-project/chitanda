@@ -240,6 +240,42 @@
         </a-form-item>
       </template>
 
+      <!-- tsubasa settings -->
+      <template v-if="outbound.protocol === Protocols.Tsubasa">
+        <a-form-item label='{{ i18n "pages.inbounds.address" }}' :required="true">
+          <a-input v-model.trim="outbound.settings.server" placeholder="1.2.3.4:40000 或 domain.com:40000"></a-input>
+        </a-form-item>
+        <a-form-item :required="true">
+          <template slot="label">
+            <a-tooltip>
+              <template slot="title">
+                <span>{{ i18n "reset" }}</span>
+              </template>
+              密码 (Password) <a-icon @click="outbound.settings.password = RandomUtil.randomSeq(24)" type="sync" style="cursor: pointer; color: #1890ff;"></a-icon>
+            </a-tooltip>
+          </template>
+          <a-input v-model.trim="outbound.settings.password" placeholder="与对端 Tsubasa 入站用户密码一致"></a-input>
+        </a-form-item>
+        <a-form-item label="外层伪装 (Look)">
+          <a-select v-model="outbound.settings.look" :dropdown-class-name="themeSwitcher.currentTheme">
+            <a-select-option value="quic">quic (Chrome QUIC 握手伪装 · 推荐)</a-select-option>
+            <a-select-option value="">关闭 (纯随机 / 无伪装)</a-select-option>
+          </a-select>
+        </a-form-item>
+        <a-form-item v-if="outbound.settings.look === 'quic'" label="伪装 SNI (look_name)">
+          <a-input v-model.trim="outbound.settings.look_name" placeholder="cloudflare.com"></a-input>
+        </a-form-item>
+        <a-form-item label="多路并发路径 (paths)">
+          <a-input-number v-model.number="outbound.settings.paths" :min="1" :max="4"></a-input-number>
+        </a-form-item>
+        <a-form-item label="自适应抗丢包与修复">
+          <a-space size="large">
+            <span><a-switch v-model="outbound.settings.fec" size="small"></a-switch> GF(256) FEC</span>
+            <span><a-switch v-model="outbound.settings.harq" :disabled="!outbound.settings.fec" size="small"></a-switch> HARQ 补包</span>
+          </a-space>
+        </a-form-item>
+      </template>
+
       <!-- Address + Port -->
       <template v-if="outbound.hasAddressPort()">
         <a-form-item label='{{ i18n "pages.inbounds.address" }}'>
@@ -544,7 +580,7 @@
     </a-form>
   </a-tab-pane>
   <a-tab-pane key="2" tab="JSON" force-render="true">
-    <a-form-item style="margin: 10px 0"> Link: <a-input v-model.trim="outModal.link" style="width: 300px; margin-right: 5px;" placeholder="vmess:// vless:// trojan:// ss:// chitanda://"></a-input>
+    <a-form-item style="margin: 10px 0"> Link: <a-input v-model.trim="outModal.link" style="width: 300px; margin-right: 5px;" placeholder="vmess:// vless:// trojan:// ss:// chitanda:// tsubasa://"></a-input>
       <a-button @click="convertLink" type="primary">
         <a-icon type="form"></a-icon>
       </a-button>

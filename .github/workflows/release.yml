@@ -97,12 +97,13 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           tag_name: "3x-ui-v2.3.11"
-          name: "3X-UI v2.3.11 (Chitanda Xray v26.12.22 + BBR + Wire v3)"
+          name: "3X-UI v2.3.11 (Chitanda Xray v26.12.22 + BBR + Wire v3 + Tsubasa)"
           body: |
-            Customized **3X-UI v2.3.11** with native visual UI support for **Chitanda Protocol** (`h2`, `stream`, `h3`, `auto`, `h1`).
+            Customized **3X-UI v2.3.11** with native visual UI support for **Chitanda** (`h2`, `stream`, `h3`, `auto`, `h1`) and **Tsubasa** (native UDP + QUIC Look + GF(256) FEC + HARQ).
             
             ### Features:
-            - **Bundled Core v26.12.22**: Pre-packaged with `chitanda` Xray-core `v26.12.22` (H3/QUIC BBR default, Wire v3, SIMD/VAES acceleration).
+            - **Bundled Core v26.12.22**: Pre-packaged with `chitanda` Xray-core `v26.12.22` (H3/QUIC BBR default, Wire v3, SIMD/VAES acceleration, and native `proxy/tsubasa`).
+            - **Native Tsubasa Inbound & Outbound UI**: Multi-user management, `quic` look camouflage, adaptive GF(256) FEC / HARQ, multi-path outbound, and `tsubasa://` / JSON subscriptions.
             - **Chitanda BBR & Wire v3 Controls**: Default `quic_cc: bbr` (optional `cubic`), `fec_mode` (`auto`/`on`/`off`), `harq`, `calibrate`, `quic_look` + `look_target`/`look_name`, and `cipher` (`xchacha20-poly1305`/`aes-256-gcm`).
             - **Visual Chitanda Inbound & Outbound Forms**: Full multi-user support, dynamic autoscaler outbound, one-click PSK generator.
             - **Security Controls**: Bind `server_id` anti-replay and default tmpfs replay cache.
