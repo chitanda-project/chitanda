@@ -39,12 +39,12 @@ type ChitandaOption struct {
 	UDP              *bool  `proxy:"udp,omitempty"`
 	SkipCertVerify   bool   `proxy:"skip-cert-verify,omitempty"`
 	QUICCC           string `proxy:"quic-cc,omitempty"`   // "bbr" (default) or "cubic"
-	FECMode          string `proxy:"fec-mode,omitempty"`  // "", "auto", "on", "off"
-	HARQ             bool   `proxy:"harq,omitempty"`      // Bounded HARQ on-demand repairs
-	Calibrate        bool   `proxy:"calibrate,omitempty"` // Drop-window calibration & PMTU discovery
-	QUICLook         bool   `proxy:"quic-look,omitempty"` // Chrome QUIC v1 Initial camouflage
+	FECMode          string `proxy:"fec-mode,omitempty"`  // "auto" (default), "on", "off"
+	HARQ             *bool  `proxy:"harq,omitempty"`      // Bounded HARQ on-demand repairs (default true)
+	Calibrate        *bool  `proxy:"calibrate,omitempty"` // Drop-window calibration & PMTU discovery (default true)
+	QUICLook         bool   `proxy:"quic-look,omitempty"` // Chrome QUIC v1 Initial camouflage (default false)
 	LookName         string `proxy:"look-name,omitempty"` // SNI for quic-look
-	Cipher           string `proxy:"cipher,omitempty"`    // "", "xchacha20-poly1305" (default), "aes-256-gcm" (VAES)
+	Cipher           string `proxy:"cipher,omitempty"`    // "aes-256-gcm" (default, VAES) or "xchacha20-poly1305"
 	UDPPorts         []int  `proxy:"udp-ports,omitempty"` // Multi-port OWD migration targets
 }
 
@@ -151,6 +151,26 @@ func (c *Chitanda) getClient() (*client.Client, error) {
 		scaler = autoscaler.New(scalerCfg)
 	}
 
+	quicCC := strings.ToLower(strings.TrimSpace(c.option.QUICCC))
+	if quicCC == "" {
+		quicCC = "bbr"
+	}
+	fecMode := strings.ToLower(strings.TrimSpace(c.option.FECMode))
+	if fecMode == "" {
+		fecMode = "auto"
+	}
+	harq := true
+	if c.option.HARQ != nil {
+		harq = *c.option.HARQ
+	}
+	calibrate := true
+	if c.option.Calibrate != nil {
+		calibrate = *c.option.Calibrate
+	}
+	cipherName := strings.ToLower(strings.TrimSpace(c.option.Cipher))
+	if cipherName == "" {
+		cipherName = "aes-256-gcm"
+	}
 	cli, err := client.New(client.Config{
 		Server:             serverAddr,
 		ServerName:         sni,
@@ -163,13 +183,13 @@ func (c *Chitanda) getClient() (*client.Client, error) {
 		MaxPoolSize:        c.option.MaxPoolSize,
 		Autoscaler:         scaler,
 		InsecureSkipVerify: c.option.SkipCertVerify,
-		QUICCC:             strings.ToLower(strings.TrimSpace(c.option.QUICCC)),
-		FECMode:            strings.ToLower(strings.TrimSpace(c.option.FECMode)),
-		HARQ:               c.option.HARQ,
-		Calibrate:          c.option.Calibrate,
+		QUICCC:             quicCC,
+		FECMode:            fecMode,
+		HARQ:               harq,
+		Calibrate:          calibrate,
 		QUICLook:           c.option.QUICLook,
 		LookName:           strings.TrimSpace(c.option.LookName),
-		Cipher:             strings.ToLower(strings.TrimSpace(c.option.Cipher)),
+		Cipher:             cipherName,
 		UDPPorts:           c.option.UDPPorts,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			return c.dialer.DialContext(ctx, network, addr)
