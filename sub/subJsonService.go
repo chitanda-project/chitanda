@@ -393,8 +393,17 @@ func (s *SubJsonService) genChitanda(inbound *model.Inbound, streamSettings json
 		fecMode, _ = inboundSettings["fec"].(string)
 	}
 	fecMode = strings.ToLower(strings.TrimSpace(fecMode))
-	harq, _ := inboundSettings["harq"].(bool)
-	calibrate, _ := inboundSettings["calibrate"].(bool)
+	if fecMode == "" {
+		fecMode = "auto"
+	}
+	harq := true
+	if v, ok := inboundSettings["harq"].(bool); ok {
+		harq = v
+	}
+	calibrate := true
+	if v, ok := inboundSettings["calibrate"].(bool); ok {
+		calibrate = v
+	}
 	quicLook, _ := inboundSettings["quic_look"].(bool)
 	lookName := ""
 	if lt, ok := inboundSettings["look_target"].(string); ok && strings.TrimSpace(lt) != "" {
@@ -405,6 +414,9 @@ func (s *SubJsonService) genChitanda(inbound *model.Inbound, streamSettings json
 	}
 	cipherName, _ := inboundSettings["cipher"].(string)
 	cipherName = strings.ToLower(strings.TrimSpace(cipherName))
+	if cipherName == "" {
+		cipherName = "aes-256-gcm"
+	}
 
 	chitandaSetting := ChitandaOutboundSetting{
 		Server:     fmt.Sprintf("%s:%d", inbound.Listen, inbound.Port),

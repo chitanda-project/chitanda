@@ -240,13 +240,23 @@ func (s *SubService) genChitandaLink(inbound *model.Inbound, email string) strin
 	if fecMode == "" {
 		fecMode, _ = settings["fec"].(string)
 	}
-	if fm := strings.ToLower(strings.TrimSpace(fecMode)); fm != "" {
-		link += "&fec_mode=" + url.QueryEscape(fm)
+	fm := strings.ToLower(strings.TrimSpace(fecMode))
+	if fm == "" {
+		fm = "auto"
 	}
-	if harq, ok := settings["harq"].(bool); ok && harq {
+	link += "&fec_mode=" + url.QueryEscape(fm)
+	harq := true
+	if v, ok := settings["harq"].(bool); ok {
+		harq = v
+	}
+	if harq {
 		link += "&harq=1"
 	}
-	if cal, ok := settings["calibrate"].(bool); ok && cal {
+	cal := true
+	if v, ok := settings["calibrate"].(bool); ok {
+		cal = v
+	}
+	if cal {
 		link += "&calibrate=1"
 	}
 	if ql, ok := settings["quic_look"].(bool); ok && ql {
@@ -255,9 +265,12 @@ func (s *SubService) genChitandaLink(inbound *model.Inbound, email string) strin
 			link += "&look_name=" + url.QueryEscape(strings.TrimSpace(lt))
 		}
 	}
-	if cipherName, ok := settings["cipher"].(string); ok && strings.TrimSpace(cipherName) != "" {
-		link += "&cipher=" + url.QueryEscape(strings.ToLower(strings.TrimSpace(cipherName)))
+	cipherName, _ := settings["cipher"].(string)
+	cipherName = strings.ToLower(strings.TrimSpace(cipherName))
+	if cipherName == "" {
+		cipherName = "aes-256-gcm"
 	}
+	link += "&cipher=" + url.QueryEscape(cipherName)
 	link += "#" + url.QueryEscape(remark)
 	return link
 }

@@ -152,6 +152,20 @@ func (s *XrayService) GetXrayConfig() (*xray.Config, error) {
 				if qcc, ok := settings["quic_cc"].(string); !ok || strings.TrimSpace(qcc) == "" {
 					settings["quic_cc"] = "bbr"
 				}
+				if fm, ok := settings["fec_mode"].(string); !ok || strings.TrimSpace(fm) == "" {
+					if f, ok2 := settings["fec"].(string); !ok2 || strings.TrimSpace(f) == "" {
+						settings["fec_mode"] = "auto"
+					}
+				}
+				if _, ok := settings["harq"].(bool); !ok {
+					settings["harq"] = true
+				}
+				if _, ok := settings["calibrate"].(bool); !ok {
+					settings["calibrate"] = true
+				}
+				if cn, ok := settings["cipher"].(string); !ok || strings.TrimSpace(cn) == "" {
+					settings["cipher"] = "aes-256-gcm"
+				}
 			} else if inbound.Protocol == "tsubasa" {
 				var tsubasaUsers []map[string]interface{}
 				for _, client := range final_clients {

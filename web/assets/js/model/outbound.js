@@ -1246,7 +1246,7 @@ Outbound.WireguardSettings.Peer = class extends CommonClass {
 };
 
 Outbound.ChitandaSettings = class extends CommonClass {
-    constructor(server='', server_name='', server_id='', psk='', path='/api/v1/sync', transport='h2', pool_size=4, allow_insecure=false, auto_scale=false, max_pool_size=8, quic_cc='bbr', fec_mode='', harq=false, calibrate=false, quic_look=false, look_name='', cipher='') {
+    constructor(server='', server_name='', server_id='', psk='', path='/api/v1/sync', transport='h2', pool_size=4, allow_insecure=false, auto_scale=false, max_pool_size=8, quic_cc='bbr', fec_mode='auto', harq=true, calibrate=true, quic_look=false, look_name='', cipher='aes-256-gcm') {
         super();
         this.server = server;
         this.server_name = server_name;
@@ -1259,12 +1259,12 @@ Outbound.ChitandaSettings = class extends CommonClass {
         this.auto_scale = auto_scale;
         this.max_pool_size = max_pool_size;
         this.quic_cc = quic_cc || 'bbr';
-        this.fec_mode = fec_mode || '';
-        this.harq = !!harq;
-        this.calibrate = !!calibrate;
+        this.fec_mode = fec_mode || 'auto';
+        this.harq = harq !== false;
+        this.calibrate = calibrate !== false;
         this.quic_look = !!quic_look;
         this.look_name = look_name || '';
-        this.cipher = cipher || '';
+        this.cipher = cipher || 'aes-256-gcm';
     }
 
     static fromJson(json={}) {
@@ -1280,12 +1280,12 @@ Outbound.ChitandaSettings = class extends CommonClass {
             json.auto_scale ?? json.autoScale ?? false,
             json.max_pool_size ?? json.maxPoolSize ?? 8,
             json.quic_cc ?? json.quicCc ?? 'bbr',
-            json.fec_mode ?? json.fec ?? '',
-            !!json.harq,
-            !!json.calibrate,
+            json.fec_mode ?? json.fec ?? 'auto',
+            json.harq !== false,
+            json.calibrate !== false,
             !!json.quic_look,
             json.look_name ?? json.lookName ?? '',
-            json.cipher ?? ''
+            json.cipher ?? 'aes-256-gcm'
         );
     }
 

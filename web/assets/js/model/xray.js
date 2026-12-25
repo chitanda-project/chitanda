@@ -2059,12 +2059,12 @@ Inbound.ChitandaSettings = class extends Inbound.Settings {
                 server_id='',
                 replay_file='',
                 quic_cc='bbr',
-                fec_mode='',
-                harq=false,
-                calibrate=false,
+                fec_mode='auto',
+                harq=true,
+                calibrate=true,
                 quic_look=false,
                 look_target='',
-                cipher='') {
+                cipher='aes-256-gcm') {
         super(protocol);
         this.chitandas = chitandas;
         this.psk = psk || (this.chitandas && this.chitandas[0] ? this.chitandas[0].password : RandomUtil.randomSeq(32));
@@ -2075,12 +2075,12 @@ Inbound.ChitandaSettings = class extends Inbound.Settings {
         this.server_id = server_id;
         this.replay_file = replay_file;
         this.quic_cc = quic_cc || 'bbr';
-        this.fec_mode = fec_mode || '';
-        this.harq = !!harq;
-        this.calibrate = !!calibrate;
+        this.fec_mode = fec_mode || 'auto';
+        this.harq = harq !== false;
+        this.calibrate = calibrate !== false;
         this.quic_look = !!quic_look;
         this.look_target = look_target || '';
-        this.cipher = cipher || '';
+        this.cipher = cipher || 'aes-256-gcm';
     }
 
     indexOfClientById(id) {
@@ -2124,12 +2124,12 @@ Inbound.ChitandaSettings = class extends Inbound.Settings {
             json.server_id || '',
             json.replay_file || '',
             json.quic_cc || 'bbr',
-            json.fec_mode || json.fec || '',
-            !!json.harq,
-            !!json.calibrate,
+            json.fec_mode || json.fec || 'auto',
+            json.harq !== false,
+            json.calibrate !== false,
             !!json.quic_look,
             json.look_target || '',
-            json.cipher || '',
+            json.cipher || 'aes-256-gcm',
         );
     }
 
