@@ -33,9 +33,13 @@ const (
 )
 
 func NewHTTP3Server(handler http.Handler, tlsConfig *tls.Config, initialPacketSize uint16) *http3.Server {
+	return NewHTTP3ServerWithCC(handler, tlsConfig, initialPacketSize, "")
+}
+
+func NewHTTP3ServerWithCC(handler http.Handler, tlsConfig *tls.Config, initialPacketSize uint16, quicCC string) *http3.Server {
 	return &http3.Server{
 		TLSConfig:       tlsConfig,
-		QUICConfig:      quicconfig.Server(initialPacketSize),
+		QUICConfig:      quicconfig.ServerWithCC(initialPacketSize, quicCC),
 		Handler:         handler,
 		EnableDatagrams: true,
 		MaxHeaderBytes:  16 << 10,
@@ -43,7 +47,7 @@ func NewHTTP3Server(handler http.Handler, tlsConfig *tls.Config, initialPacketSi
 	}
 }
 
-func newHTTP3Server(address string, handler http.Handler, ticketKeyFile, certFile, keyFile string, initialPacketSize uint16, strictSNI string) (*http3.Server, error) {
+func newHTTP3Server(address string, handler http.Handler, ticketKeyFile, certFile, keyFile string, initialPacketSize uint16, strictSNI string, quicCC ...string) (*http3.Server, error) {
 	ticketKey, err := auth.LoadPSK(ticketKeyFile)
 	if err != nil {
 		return nil, err
@@ -73,7 +77,11 @@ func newHTTP3Server(address string, handler http.Handler, ticketKeyFile, certFil
 		},
 	}
 	tlsConfig.SetSessionTicketKeys([][32]byte{key})
-	server := NewHTTP3Server(handler, tlsConfig, initialPacketSize)
+	cc := ""
+	if len(quicCC) > 0 {
+		cc = quicCC[0]
+	}
+	server := NewHTTP3ServerWithCC(handler, tlsConfig, initialPacketSize, cc)
 	server.Addr = address
 	return server, nil
 }

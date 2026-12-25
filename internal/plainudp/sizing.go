@@ -134,6 +134,18 @@ func (c *Codec) EncodePacketShaped(
 
 	// Split path: fragment innerBody so every resulting wire packet <= maxWire
 	// and avoids cfg.Window (either strictly below Window.Lo or padded above Window.Hi).
+	return c.encodeFragmented(dir, sessionID, innerBody, now, cfg)
+}
+
+func (c *Codec) encodeFragmented(
+	dir Direction,
+	sessionID uint64,
+	innerBody []byte,
+	now time.Time,
+	cfg SizingConfig,
+) ([][]byte, error) {
+	maxWire := cfg.maxWire()
+	outer := cfg.OuterOverhead
 	maxChunk := maxWire - outer - baseAEADWireOverhead - fragFrameOverhead
 	if cfg.Window.Active() && (cfg.Policy == PolicySplit || cfg.Window.Hi >= maxWire) {
 		belowMax := cfg.Window.Lo - 1 - outer - baseAEADWireOverhead - fragFrameOverhead
@@ -186,6 +198,100 @@ func (c *Codec) EncodePacketShaped(
 		out = append(out, pkt)
 	}
 	return out, nil
+}
+
+// MaxFECSourceLen returns the largest inner body length whose FrameFECData and
+// FrameFECRepair packets fit within cfg.MaxWire (and below cfg.Window.Lo when
+// padding above cfg.Window is disallowed or impossible).
+func MaxFECSourceLen(cfg SizingConfig) int {
+	limitWire := cfg.maxWire()
+	if cfg.Window.Active() && (cfg.Policy == PolicySplit || cfg.Window.Hi >= limitWire) {
+		below := cfg.Window.Lo - 1
+		if below > 0 && below < limitWire {
+			limitWire = below
+		}
+	}
+	// Repair symbols carry a 2-byte source length prefix inside GF(256) blocks.
+	return limitWire - cfg.OuterOverhead - baseAEADWireOverhead - fecRepairHdrLen - 2
+}
+
+// SplitInnerBodyForFEC splits innerBody into MTU-safe FrameFrag inner frames
+// before FEC encoding whenever innerBody exceeds MaxFECSourceLen(cfg).
+// Normal-sized payloads are returned unchanged as a single-element slice so
+// wire format remains 100% compatible with peers without nested fragmentation.
+func (c *Codec) SplitInnerBodyForFEC(innerBody []byte, cfg SizingConfig) ([][]byte, error) {
+	maxSource := MaxFECSourceLen(cfg)
+	if len(innerBody) <= maxSource {
+		return [][]byte{innerBody}, nil
+	}
+	maxChunk := maxSource - fragFrameOverhead
+	if maxChunk < 32 {
+		return nil, fmt.Errorf("plainudp: effective FEC fragment chunk %d too small", maxChunk)
+	}
+	total := (len(innerBody) + maxChunk - 1) / maxChunk
+	if total > 255 {
+		return nil, fmt.Errorf("plainudp: FEC datagram requires %d fragments (max 255)", total)
+	}
+	fragID := c.nextFragID()
+	out := make([][]byte, 0, total)
+	for i := 0; i < total; i++ {
+		start := i * maxChunk
+		end := min(start+maxChunk, len(innerBody))
+		chunk := innerBody[start:end]
+		frameBuf := make([]byte, fragFrameOverhead+len(chunk))
+		frameBuf[0] = FrameFrag
+		binary.BigEndian.PutUint32(frameBuf[1:5], fragID)
+		frameBuf[5] = byte(i)
+		frameBuf[6] = byte(total)
+		binary.BigEndian.PutUint16(frameBuf[7:9], uint16(len(chunk)))
+		copy(frameBuf[fragFrameOverhead:], chunk)
+		out = append(out, frameBuf)
+	}
+	return out, nil
+}
+
+// EncodeFECFrameShaped encrypts a FrameFECData or FrameFECRepair body while
+// honoring cfg.MaxWire and cfg.Window. When a packet falls inside cfg.Window
+// and fits <= cfg.MaxWire after padding, it appends random trailing pad bytes
+// directly to the FEC frame (transparently stripped by ParseFECFrame via bodyLen).
+// Otherwise, if it exceeds cfg.MaxWire or cannot be padded above cfg.Window,
+// it falls back to FrameFrag fragmentation.
+func (c *Codec) EncodeFECFrameShaped(
+	dir Direction,
+	sessionID uint64,
+	fecFrame []byte,
+	now time.Time,
+	cfg SizingConfig,
+) ([][]byte, error) {
+	maxWire := cfg.maxWire()
+	outer := cfg.OuterOverhead
+	wireLen := outer + baseAEADWireOverhead + len(fecFrame)
+
+	if wireLen <= maxWire && !cfg.Window.Contains(wireLen) {
+		pkt, err := c.encodeRawPlaintext(nil, dir, sessionID, fecFrame, now)
+		if err != nil {
+			return nil, err
+		}
+		return [][]byte{pkt}, nil
+	}
+
+	if len(fecFrame) >= fecDataHdrLen &&
+		(fecFrame[0] == FrameFECData || fecFrame[0] == FrameFECRepair) &&
+		cfg.Policy != PolicySplit &&
+		cfg.Window.Contains(wireLen) &&
+		cfg.Window.Hi+1 <= maxWire {
+		padLen := (cfg.Window.Hi + 1) - wireLen
+		padded := make([]byte, len(fecFrame)+padLen)
+		copy(padded, fecFrame)
+		_, _ = rand.Read(padded[len(fecFrame):])
+		pkt, err := c.encodeRawPlaintext(nil, dir, sessionID, padded, now)
+		if err != nil {
+			return nil, err
+		}
+		return [][]byte{pkt}, nil
+	}
+
+	return c.encodeFragmented(dir, sessionID, fecFrame, now, cfg)
 }
 
 var globalFragCounter atomic.Uint32

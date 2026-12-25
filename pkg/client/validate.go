@@ -35,6 +35,11 @@ func ValidateConfig(cfg Config) error {
 	if cfg.TCPTransport != "stream" && cfg.TCPTransport != "h1" && cfg.TCPTransport != "plain-h1" && cfg.ServerName == "" {
 		return fmt.Errorf("chitanda: serverName is required for TLS carriers")
 	}
+	switch strings.ToLower(strings.TrimSpace(cfg.QUICCC)) {
+	case "", "bbr", "cubic":
+	default:
+		return fmt.Errorf("chitanda: invalid quic-cc %q (expected bbr or cubic)", cfg.QUICCC)
+	}
 	return nil
 }
 

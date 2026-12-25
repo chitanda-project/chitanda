@@ -3,6 +3,7 @@ package plainudp
 import (
 	"encoding/binary"
 	"errors"
+	"math"
 	"sync"
 	"time"
 )
@@ -13,15 +14,24 @@ import (
 const FrameLossReport byte = 0x8A
 
 const (
-	fecDataHdrLen    = 9  // [0x85][4B genID][1B symIdx][1B genK][2B bodyLen]
-	fecRepairHdrLen  = 9  // [0x86][4B genID][1B repairIdx][1B genK][2B bodyLen]
-	harqNackHdrLen   = 6  // [0x87][4B genID][1B missingCount]
-	lossReportLen    = 10 // [0x8A][4B observed][4B lost][1B maxBurst]
-	defaultGenTTL    = 250 * time.Millisecond
-	defaultMaxGens   = 16
-	defaultMaxDecGen = 64
-	defaultMaxHARQ   = 4 // max extra repair symbols sent per HARQ NACK round
-	defaultMaxRounds = 2 // max HARQ NACK rounds per generation
+	fecDataHdrLen         = 9  // [0x85][4B genID][1B symIdx][1B genK][2B bodyLen]
+	fecRepairHdrLen       = 9  // [0x86][4B genID][1B repairIdx][1B genK][2B bodyLen]
+	harqNackHdrLen        = 6  // [0x87][4B genID][1B missingCount]
+	lossReportLen         = 10 // [0x8A][4B observed][4B lost][1B maxBurst]
+	defaultGenTTL         = 400 * time.Millisecond
+	minGenTTL             = 250 * time.Millisecond
+	maxGenTTL             = 1500 * time.Millisecond
+	defaultMaxGens        = 256
+	maxSenderGensCap      = 512
+	defaultMaxDecGen      = 256
+	maxRecvGensCap        = 512
+	defaultMaxSenderBytes = 4 << 20 // 4 MiB per-session sender HARQ retention cap
+	defaultMaxRecvBytes   = 4 << 20 // 4 MiB per-session receiver FEC state cap
+	defaultMaxHARQ        = 4       // max extra repair symbols sent per HARQ NACK round
+	defaultMaxRounds      = 2       // max HARQ NACK rounds per generation
+	defaultHARQWait       = 18 * time.Millisecond
+	defaultNackRetry      = 35 * time.Millisecond
+	fecSymbolMetaOverhead = 64
 )
 
 // EncodeInnerBody encodes [ATYP+addr][payload] using the exact Wire v2 inner format.
@@ -127,24 +137,49 @@ type sentFECGen struct {
 	sentRepairs int
 	harqSent    int
 	sealedAt    time.Time
+	byteSize    int
+}
+
+func sentGenByteSize(sources [][]byte) int {
+	n := 0
+	for _, s := range sources {
+		n += len(s) + fecSymbolMetaOverhead
+	}
+	return n
+}
+
+func clampDuration(d, lo, hi time.Duration) time.Duration {
+	if d < lo {
+		return lo
+	}
+	if d > hi {
+		return hi
+	}
+	return d
 }
 
 // FECSender tracks active FEC generations, generates systematic GF(256) repair
 // symbols when AutoFECController is ACTIVE, and answers bounded HARQ NACKs.
 type FECSender struct {
-	mu      sync.Mutex
-	ctrl    *AutoFECController
-	genK    int
-	nextGen uint32
-	curSrc  [][]byte
-	curGen  uint32
-	curAt   time.Time
-	repairs int
-	harqOn  bool
-	ring    map[uint32]*sentFECGen
-	order   []uint32
-	ttl     time.Duration
-	maxGens int
+	mu              sync.Mutex
+	ctrl            *AutoFECController
+	genK            int
+	nextGen         uint32
+	curSrc          [][]byte
+	curGen          uint32
+	curAt           time.Time
+	repairs         int
+	harqOn          bool
+	ring            map[uint32]*sentFECGen
+	order           []uint32
+	ringBytes       int
+	maxBytes        int
+	ttl             time.Duration
+	maxGens         int
+	rtt             time.Duration
+	rateWindowStart time.Time
+	rateWindowGens  int
+	genRatePerSec   float64
 }
 
 // NewFECSender builds a sender bound to ctrl (may be nil to disable FEC).
@@ -154,12 +189,65 @@ func NewFECSender(ctrl *AutoFECController) *FECSender {
 		genK = ctrl.cfg.GenK
 	}
 	return &FECSender{
-		ctrl:    ctrl,
-		genK:    genK,
-		nextGen: 1,
-		ring:    make(map[uint32]*sentFECGen, defaultMaxGens),
-		ttl:     defaultGenTTL,
-		maxGens: defaultMaxGens,
+		ctrl:     ctrl,
+		genK:     genK,
+		nextGen:  1,
+		ring:     make(map[uint32]*sentFECGen, 16),
+		ttl:      defaultGenTTL,
+		maxGens:  defaultMaxGens,
+		maxBytes: defaultMaxSenderBytes,
+	}
+}
+
+// SetRTT feeds a live round-trip time sample so the HARQ retention TTL and
+// generation capacity scale to cover multiple HARQ rounds within the byte cap.
+func (s *FECSender) SetRTT(rtt time.Duration) {
+	if s == nil || rtt <= 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.rtt == 0 {
+		s.rtt = rtt
+	} else {
+		s.rtt = (3*s.rtt + rtt) / 4
+	}
+	s.ttl = clampDuration(3*s.rtt+100*time.Millisecond, minGenTTL, maxGenTTL)
+	s.recomputeCapacityLocked()
+}
+
+func (s *FECSender) recomputeCapacityLocked() {
+	desired := defaultMaxGens
+	if s.genRatePerSec > 0 {
+		needed := int(math.Ceil(s.genRatePerSec * s.ttl.Seconds() * 1.25))
+		if needed > desired {
+			desired = needed
+		}
+	}
+	if desired > maxSenderGensCap {
+		desired = maxSenderGensCap
+	}
+	s.maxGens = desired
+}
+
+func (s *FECSender) recordSealedGenLocked(now time.Time) {
+	if s.rateWindowStart.IsZero() {
+		s.rateWindowStart = now
+		s.rateWindowGens = 1
+		return
+	}
+	s.rateWindowGens++
+	elapsed := now.Sub(s.rateWindowStart)
+	if elapsed >= 100*time.Millisecond {
+		inst := float64(s.rateWindowGens) / elapsed.Seconds()
+		if s.genRatePerSec == 0 {
+			s.genRatePerSec = inst
+		} else {
+			s.genRatePerSec = 0.35*inst + 0.65*s.genRatePerSec
+		}
+		s.rateWindowStart = now
+		s.rateWindowGens = 0
+		s.recomputeCapacityLocked()
 	}
 }
 
@@ -323,14 +411,27 @@ func (s *FECSender) sealCurrentLocked(now time.Time) [][]byte {
 }
 
 func (s *FECSender) storeGenLocked(g *sentFECGen) {
-	if _, exists := s.ring[g.genID]; !exists {
+	s.recordSealedGenLocked(g.sealedAt)
+	if g.byteSize == 0 {
+		g.byteSize = sentGenByteSize(g.sources)
+	}
+	if old, exists := s.ring[g.genID]; exists {
+		s.ringBytes -= old.byteSize
+	} else {
 		s.order = append(s.order, g.genID)
 	}
 	s.ring[g.genID] = g
-	for len(s.order) > s.maxGens {
+	s.ringBytes += g.byteSize
+	for len(s.order) > s.maxGens || (s.maxBytes > 0 && s.ringBytes > s.maxBytes && len(s.order) > 1) {
 		oldest := s.order[0]
 		s.order = s.order[1:]
+		if old := s.ring[oldest]; old != nil {
+			s.ringBytes -= old.byteSize
+		}
 		delete(s.ring, oldest)
+	}
+	if s.ringBytes < 0 {
+		s.ringBytes = 0
 	}
 }
 
@@ -339,12 +440,18 @@ func (s *FECSender) pruneLocked(now time.Time) {
 	for _, gid := range s.order {
 		g := s.ring[gid]
 		if g == nil || now.Sub(g.sealedAt) > s.ttl {
+			if g != nil {
+				s.ringBytes -= g.byteSize
+			}
 			delete(s.ring, gid)
 			continue
 		}
 		keep = append(keep, gid)
 	}
 	s.order = keep
+	if s.ringBytes < 0 {
+		s.ringBytes = 0
+	}
 }
 
 // HandleHARQNack generates up to defaultMaxHARQ bounded extra repair frames for
@@ -392,6 +499,8 @@ func (s *FECSender) HandleHARQNack(genID uint32, missingCount int, now time.Time
 type recvFECEntry struct {
 	dec        *FECGenerationDecoder
 	delivered  []bool
+	kFinalized bool // true once a repair symbol has established the authoritative sealed K
+	byteSize   int
 	lastAt     time.Time
 	nackSentAt time.Time
 	nackRounds int
@@ -404,10 +513,14 @@ type FECReceiver struct {
 	mu          sync.Mutex
 	gens        map[uint32]*recvFECEntry
 	order       []uint32
+	heldBytes   int
+	maxBytes    int
 	ttl         time.Duration
 	maxHeld     int
+	rtt         time.Duration
 	harqEnabled bool
 	harqWait    time.Duration
+	nackRetry   time.Duration
 	// Sequence-gap telemetry
 	seqInit      bool
 	maxSeq       uint64
@@ -454,11 +567,40 @@ func (r *FECReceiver) fillGap(seq uint64) {
 // NewFECReceiver builds a bounded receiver.
 func NewFECReceiver(enableHARQ bool) *FECReceiver {
 	return &FECReceiver{
-		gens:        make(map[uint32]*recvFECEntry, defaultMaxDecGen),
+		gens:        make(map[uint32]*recvFECEntry, 16),
 		ttl:         defaultGenTTL,
 		maxHeld:     defaultMaxDecGen,
+		maxBytes:    defaultMaxRecvBytes,
 		harqEnabled: enableHARQ,
-		harqWait:    18 * time.Millisecond,
+		harqWait:    defaultHARQWait,
+		nackRetry:   defaultNackRetry,
+	}
+}
+
+// SetRTT feeds a live round-trip time sample so receiver retention, HARQ wait,
+// and NACK retry spacing adapt cleanly to the link's RTT.
+func (r *FECReceiver) SetRTT(rtt time.Duration) {
+	if r == nil || rtt <= 0 {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.rtt == 0 {
+		r.rtt = rtt
+	} else {
+		r.rtt = (3*r.rtt + rtt) / 4
+	}
+	r.ttl = clampDuration(3*r.rtt+100*time.Millisecond, minGenTTL, maxGenTTL)
+	r.harqWait = clampDuration(r.rtt/4, defaultHARQWait, 60*time.Millisecond)
+	r.nackRetry = clampDuration(r.rtt+15*time.Millisecond, defaultNackRetry, 500*time.Millisecond)
+	if r.ttl > defaultGenTTL {
+		scaled := int(float64(defaultMaxDecGen) * (r.ttl.Seconds() / defaultGenTTL.Seconds()))
+		if scaled > maxRecvGensCap {
+			scaled = maxRecvGensCap
+		}
+		if scaled > r.maxHeld {
+			r.maxHeld = scaled
+		}
 	}
 }
 
@@ -543,24 +685,43 @@ func (r *FECReceiver) PushSymbol(sym FECSymbol, isRepair bool, now time.Time) (d
 	if k <= 0 || k > MaxFECGenK {
 		return nil, errors.New("plainudp/fec: invalid K")
 	}
+	if !isRepair && int(sym.Index) >= k {
+		return nil, errors.New("plainudp/fec: invalid source index")
+	}
+	if isRepair && int(sym.Index) < k {
+		return nil, errors.New("plainudp/fec: invalid repair index")
+	}
 
 	e, exists := r.gens[sym.GenID]
 	if !exists {
-		if len(r.order) >= r.maxHeld {
-			oldest := r.order[0]
-			r.order = r.order[1:]
-			delete(r.gens, oldest)
+		for len(r.order) >= r.maxHeld || (r.maxBytes > 0 && r.heldBytes >= r.maxBytes && len(r.order) > 0) {
+			r.evictOldestLocked()
 		}
 		e = &recvFECEntry{
-			dec:       NewFECGenerationDecoder(sym.GenID, k, now),
-			delivered: make([]bool, k),
-			lastAt:    now,
+			dec:        NewFECGenerationDecoder(sym.GenID, k, now),
+			delivered:  make([]bool, k),
+			kFinalized: isRepair,
+			lastAt:     now,
 		}
 		r.gens[sym.GenID] = e
 		r.order = append(r.order, sym.GenID)
 	} else if e.dec.K != k {
-		// Handle tail-flushed generation where actual K < nominal GenK: preserve already-received sources.
-		if isRepair && k < e.dec.K {
+		// Handle tail-flushed short generations where data frames carry nominal GenK
+		// while repair frames carry the authoritative sealed actualK (<= GenK):
+		//   1. Repair arrives after data frames: shrink decoder from GenK -> actualK,
+		//      preserving all received sources and marking kFinalized=true.
+		//   2. Data arrives after a repair already finalized actualK: accept any source
+		//      with index < actualK and nominal K >= actualK by normalizing sym.K to actualK,
+		//      without discarding previously buffered repair symbols.
+		if isRepair {
+			if e.kFinalized || k > e.dec.K {
+				return nil, errors.New("plainudp/fec: mismatched K")
+			}
+			for i := k; i < e.dec.K; i++ {
+				if e.dec.sources[i] != nil {
+					return nil, errors.New("plainudp/fec: mismatched K")
+				}
+			}
 			nd := NewFECGenerationDecoder(sym.GenID, k, e.dec.CreatedAt)
 			for i := 0; i < k; i++ {
 				if e.dec.sources[i] != nil && len(e.dec.sources[i]) >= 2 {
@@ -575,20 +736,21 @@ func (r *FECReceiver) PushSymbol(sym FECSymbol, isRepair bool, now time.Time) (d
 					}
 				}
 			}
-			for rIdx, rData := range e.dec.repairs {
-				nd.repairs[rIdx] = rData
-			}
 			e.dec = nd
+			e.kFinalized = true
 			if len(e.delivered) > k {
 				e.delivered = e.delivered[:k]
 			}
-		} else if !isRepair && k > e.dec.K && e.dec.srcPresent == 0 {
-			e.dec = NewFECGenerationDecoder(sym.GenID, k, now)
-			e.delivered = make([]bool, k)
+		} else if e.kFinalized && k >= e.dec.K && int(sym.Index) < e.dec.K {
+			sym.K = uint8(e.dec.K)
+			k = e.dec.K
 		} else {
 			return nil, errors.New("plainudp/fec: mismatched K")
 		}
+	} else if isRepair {
+		e.kFinalized = true
 	}
+	k = e.dec.K
 	e.lastAt = now
 
 	// Deliver source symbol immediately (zero-latency fast path).
@@ -599,7 +761,27 @@ func (r *FECReceiver) PushSymbol(sym FECSymbol, isRepair bool, now time.Time) (d
 		deliveries = append(deliveries, cp)
 	}
 
+	beforeBytes := e.byteSize
 	recovered, complete, err := e.dec.AddSymbol(sym)
+	afterBytes := recvEntryByteSize(e.dec)
+	e.byteSize = afterBytes
+	r.heldBytes += afterBytes - beforeBytes
+	if r.heldBytes < 0 {
+		r.heldBytes = 0
+	}
+	for r.maxBytes > 0 && r.heldBytes > r.maxBytes && len(r.order) > 1 {
+		if r.order[0] == sym.GenID {
+			// Preserve the active generation; evict the next oldest instead.
+			victim := r.order[1]
+			r.order = append(r.order[:1], r.order[2:]...)
+			if ve := r.gens[victim]; ve != nil {
+				r.heldBytes -= ve.byteSize
+			}
+			delete(r.gens, victim)
+			continue
+		}
+		r.evictOldestLocked()
+	}
 	if err != nil {
 		return deliveries, err
 	}
@@ -618,6 +800,37 @@ func (r *FECReceiver) PushSymbol(sym FECSymbol, isRepair bool, now time.Time) (d
 	return deliveries, nil
 }
 
+func recvEntryByteSize(dec *FECGenerationDecoder) int {
+	if dec == nil {
+		return 0
+	}
+	n := 0
+	for _, s := range dec.sources {
+		if s != nil {
+			n += len(s) + fecSymbolMetaOverhead
+		}
+	}
+	for _, rp := range dec.repairs {
+		n += len(rp) + fecSymbolMetaOverhead
+	}
+	return n
+}
+
+func (r *FECReceiver) evictOldestLocked() {
+	if len(r.order) == 0 {
+		return
+	}
+	oldest := r.order[0]
+	r.order = r.order[1:]
+	if old := r.gens[oldest]; old != nil {
+		r.heldBytes -= old.byteSize
+	}
+	delete(r.gens, oldest)
+	if r.heldBytes < 0 {
+		r.heldBytes = 0
+	}
+}
+
 // PendingHARQNacks returns bounded FrameHARQNack frame bodies for incomplete
 // generations that have stalled for >= harqWait without exceeding maxRounds.
 func (r *FECReceiver) PendingHARQNacks(now time.Time) [][]byte {
@@ -627,6 +840,11 @@ func (r *FECReceiver) PendingHARQNacks(now time.Time) [][]byte {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.pruneLocked(now)
+
+	retryInterval := r.nackRetry
+	if retryInterval <= 0 {
+		retryInterval = defaultNackRetry
+	}
 
 	var out [][]byte
 	for _, gid := range r.order {
@@ -641,7 +859,7 @@ func (r *FECReceiver) PendingHARQNacks(now time.Time) [][]byte {
 		if now.Sub(e.lastAt) < r.harqWait {
 			continue
 		}
-		if !e.nackSentAt.IsZero() && now.Sub(e.nackSentAt) < 35*time.Millisecond {
+		if !e.nackSentAt.IsZero() && now.Sub(e.nackSentAt) < retryInterval {
 			continue
 		}
 		var idxs []uint8
@@ -663,10 +881,16 @@ func (r *FECReceiver) pruneLocked(now time.Time) {
 	for _, gid := range r.order {
 		e := r.gens[gid]
 		if e == nil || now.Sub(e.lastAt) > r.ttl {
+			if e != nil {
+				r.heldBytes -= e.byteSize
+			}
 			delete(r.gens, gid)
 			continue
 		}
 		keep = append(keep, gid)
 	}
 	r.order = keep
+	if r.heldBytes < 0 {
+		r.heldBytes = 0
+	}
 }

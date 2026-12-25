@@ -22,6 +22,7 @@ type Config struct {
 	TicketKeyFile         string
 	UDPTargetBuffer       int
 	QuicInitialPacketSize uint16
+	QuicCC                string // "bbr" (default) or "cubic"
 	StrictSNI             string // The allowed SNI for Strict SNI checking
 	AllowPrivateTargets   bool   // Allow loopback and private IP targets (for local benchmarks)
 	RawStreamListen       string // Optional TCP listen address for RawStream (e.g. ":11323")

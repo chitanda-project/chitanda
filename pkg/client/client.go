@@ -106,6 +106,7 @@ type Client struct {
 	rawLifetime    context.Context
 	rawCancel      context.CancelFunc
 	rawConnections map[io.Closer]struct{}
+	calibCache     *plainUDPCalibCache
 }
 
 // SetListenPacketForTest allows injecting a mock PacketConn for unit testing client methods like Ping.
@@ -228,9 +229,11 @@ func New(cfg Config) (*Client, error) {
 			}
 		}
 		for i := 0; i < h3Count; i++ {
-			h3Managers = append(h3Managers, newH3TransportManager(
+			mgr := newH3TransportManager(
 				cfg.Server, cfg.ServerName, rootURL, requestURL, cfg.Path, cfg.PSK, cache, cfg.QUICInitialPacketSize, cfg.InsecureSkipVerify, cfg.ListenPacket, cfg.ResolveUDP, cfg.DialPacket,
-			))
+			)
+			quicconfig.ApplyCC(mgr.quicConfig, cfg.QUICCC)
+			h3Managers = append(h3Managers, mgr)
 		}
 	}
 
@@ -259,6 +262,7 @@ func New(cfg Config) (*Client, error) {
 		sessionCache:   cache,
 		maxCarriers:    maxCarriers,
 		autoscaler:     cfg.Autoscaler,
+		calibCache:     newPlainUDPCalibCache(defaultCalibCacheTTL),
 	}
 	if cfg.TCPTransport == TCPTransportAuto {
 		c.prober = newH2Prober(c)
@@ -463,13 +467,14 @@ func (c *Client) ListenPacket(ctx context.Context) (net.PacketConn, error) {
 			}
 		}()
 		pconn, err := newPlainUDPConnWithOptions(opening.ctx, c.cfg.Server, c.cfg.PSK, c.cfg.ServerID, PlainUDPOptions{
-			FECMode:   c.cfg.FECMode,
-			HARQ:      c.cfg.HARQ,
-			Calibrate: c.cfg.Calibrate,
-			QUICLook:  c.cfg.QUICLook,
-			LookName:  c.cfg.LookName,
-			UDPPorts:  c.cfg.UDPPorts,
-			Cipher:    c.cfg.Cipher,
+			FECMode:    c.cfg.FECMode,
+			HARQ:       c.cfg.HARQ,
+			Calibrate:  c.cfg.Calibrate,
+			CalibCache: c.calibCache,
+			QUICLook:   c.cfg.QUICLook,
+			LookName:   c.cfg.LookName,
+			UDPPorts:   c.cfg.UDPPorts,
+			Cipher:     c.cfg.Cipher,
 		}, c.cfg.ListenPacket, c.cfg.ResolveUDP, c.cfg.DialPacket)
 		if err != nil {
 			if ctx.Err() != nil {
