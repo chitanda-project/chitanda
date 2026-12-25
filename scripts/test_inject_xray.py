@@ -11,22 +11,80 @@ inject = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(inject)
 
 
+SAMPLE_UDP_GO = """package inbound
+
+import (
+\t"context"
+)
+
+const (
+\tudpHubCapacity           = 256
+\tudpSessionPipeBufferSize = 64 * 1024
+)
+
+func (w *inboundWorker) listenUDP(ctx context.Context) (internet.Listener, error) {
+\tl := &udpListener{
+\t\trecvOrigDest: recvOrigDest,
+\t}
+\treturn l, nil
+}
+
+type udpListener struct {
+\trecvOrigDest bool
+\tcache        chan *udp.Packet
+}
+
+func (l *udpListener) Addr() net.Addr { return l.conn.LocalAddr() }
+
+func (l *udpListener) readLoop() {
+\toobBytes := make([]byte, 256)
+\tfor {
+\t\trawBytes := buffer.Extend(buf.Size)
+\t\tbuffer.Resize(0, int32(n))
+\t\tif buffer.IsEmpty() {
+\t\t\tbuffer.Release()
+\t\t\tcontinue
+\t\t}
+\t\tselect {
+\t\tcase l.cache <- payload:
+\t\tdefault:
+\t\t\tpayload.Payload.Release()
+\t\t}
+\t}
+}
+
+func (l *udpListener) dispatchLoop() {
+\tdefer func() {
+\t\tfor packet := range l.cache {
+\t\t\tpacket.Payload.Release()
+\t\t}
+\t}()
+\tfor {
+\t\tselect {
+\t\tcase packet, ok := <-l.cache:
+\t\t\tl.handlePacket(packet)
+\t\t}
+\t}
+}
+"""
+
+
 class InjectionAnchorTests(unittest.TestCase):
-    def test_udp_pipe_burst_budget_covers_proxy_frontends(self):
+    def test_udp_listener_budget_and_pipe_size_idempotent(self):
         with tempfile.TemporaryDirectory() as root:
             root = Path(root)
-            hub = root / "transport" / "internet" / "udp" / "hub.go"
-            worker = root / "app" / "proxyman" / "inbound" / "worker.go"
-            hub.parent.mkdir(parents=True)
-            worker.parent.mkdir(parents=True)
-            hub.write_text("type Hub struct {\n\toobBytes := make([]byte, 256)\n\t\trawBytes := buffer.Extend(buf.Size)\n\t\tbuffer.Resize(0, int32(n))", encoding="utf-8")
-            worker.write_text("h, err := udp.ListenUDP(ctx, w.address, w.port, w.stream, udp.HubCapacity(256))\n\t\tpReader, pWriter := pipe.New(pipe.DiscardOverflow(), pipe.WithSizeLimit(16*1024))", encoding="utf-8")
-            inject.inject_udp_packet_size(root)
-            result = worker.read_text(encoding="utf-8")
-            self.assertIn("pipe.WithSizeLimit(4*1024*1024)", result)
-            self.assertNotIn("pipe.WithSizeLimit(16*1024)", result)
-            inject.inject_udp_packet_size(root)
-            self.assertEqual(worker.read_text(encoding="utf-8"), result)
+            udp_go = root / "app" / "proxyman" / "inbound" / "udp.go"
+            udp_go.parent.mkdir(parents=True)
+            udp_go.write_text(SAMPLE_UDP_GO, encoding="utf-8")
+            inject.inject_udp_listener(root)
+            result = udp_go.read_text(encoding="utf-8")
+            self.assertIn("udpHubCapacity           = 8192", result)
+            self.assertIn("udpSessionPipeBufferSize = 4 * 1024 * 1024", result)
+            self.assertIn("UDPPacketBufferSize()", result)
+            self.assertIn("reserveQueueBytes", result)
+            self.assertIn("releaseQueuedPacket", result)
+            inject.inject_udp_listener(root)
+            self.assertEqual(udp_go.read_text(encoding="utf-8"), result)
 
     def test_unique_anchor_and_idempotence(self):
         original = "before\nanchor\nafter\n"
@@ -46,10 +104,10 @@ class InjectionAnchorTests(unittest.TestCase):
 
     def test_partial_previous_udp_patch_fails(self):
         with tempfile.TemporaryDirectory() as root:
-            path = Path(root) / "hub.go"
-            path.write_text("func HubPacketSize()\nfirst", encoding="utf-8")
+            path = Path(root) / "udp.go"
+            path.write_text("func (l *udpListener) releaseQueuedPacket(\nfirst", encoding="utf-8")
             with self.assertRaises(RuntimeError):
-                inject.patch_once(path, "func HubPacketSize()", [("first", "second")])
+                inject.patch_once(path, "func (l *udpListener) releaseQueuedPacket(", [("first", "second")])
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@ import os
 import sys
 import shutil
 
+
 def patch_once(path, marker, changes):
     with open(path, "r", encoding="utf-8") as f:
         content = f.read()
@@ -17,6 +18,7 @@ def patch_once(path, marker, changes):
     with open(path, "w", encoding="utf-8") as f:
         f.write(content)
 
+
 def replace_unique(content, before, after, description):
     if after in content:
         if content.count(after) != 1 or content.count(before) != 1:
@@ -26,100 +28,153 @@ def replace_unique(content, before, after, description):
         raise RuntimeError(f"Upstream {description} anchor changed; refusing incomplete integration")
     return content.replace(before, after, 1)
 
-def inject_udp_packet_size(xray_dir):
-    # Opt-in only: normal upstream protocols retain their existing allocation
-    # strategy. Chitanda must receive the entire authenticated UDP record.
-    hub = os.path.join(xray_dir, "transport", "internet", "udp", "hub.go")
-    with open(hub, encoding="utf-8") as f:
+
+def inject_udp_listener(xray_dir):
+    # Opt-in packet size only: normal upstream protocols retain their existing
+    # allocation strategy. Chitanda must receive the entire authenticated UDP
+    # record. Pipe and hub capacities apply globally because ordinary UDP
+    # frontends (e.g. Dokodemo) can route into Chitanda.
+    udp_go = os.path.join(xray_dir, "app", "proxyman", "inbound", "udp.go")
+    with open(udp_go, encoding="utf-8") as f:
         current = f.read()
-    if "func (h *Hub) ReleaseQueuedPacket(" in current:
-        # The later budget patch expands the earlier Hub/worker anchors.
-        # Validate the composed state rather than expecting the intermediate.
-        required = ("func HubPacketSize(", "packetSize int32", "var largePacket []byte",
-                    "rawBytes = largePacket", "buffer = buf.NewWithSize(int32(max(1, n)))")
+    if "func (l *udpListener) releaseQueuedPacket(" in current:
+        required = (
+            "udpHubCapacity           = 8192",
+            "udpSessionPipeBufferSize = 4 * 1024 * 1024",
+            "packetSize   int32",
+            "var largePacket []byte",
+            "rawBytes = largePacket",
+            "buffer = buf.NewWithSize(int32(max(1, n)))",
+            "func (l *udpListener) reserveQueueBytes(",
+            "func (l *udpListener) releaseQueuedPacket(",
+        )
         if any(current.count(marker) != 1 for marker in required):
-            raise RuntimeError(f"Incomplete composed packet-size integration in {hub}")
-        worker = os.path.join(xray_dir, "app", "proxyman", "inbound", "worker.go")
-        with open(worker, encoding="utf-8") as f:
-            current_worker = f.read()
-        if current_worker.count("udp.HubPacketSize(sized.UDPPacketBufferSize())") != 1 or current_worker.count("pipe.WithSizeLimit(4*1024*1024)") != 1:
-            raise RuntimeError(f"Incomplete composed worker integration in {worker}")
+            raise RuntimeError(f"Incomplete composed UDP listener integration in {udp_go}")
         return
-    patch_once(hub, "func HubPacketSize(", [
-        ("type Hub struct {", "func HubPacketSize(size int32) HubOption {\n\treturn func(h *Hub) { if size > buf.Size && size <= 65535 { h.packetSize = size } }\n}\n\ntype Hub struct {\n\tpacketSize int32"),
-        ("\toobBytes := make([]byte, 256)", "\toobBytes := make([]byte, 256)\n\tvar largePacket []byte\n\tif h.packetSize > buf.Size { largePacket = make([]byte, h.packetSize) }"),
-        ("\t\trawBytes := buffer.Extend(buf.Size)", "\t\trawBytes := buffer.Extend(buf.Size)\n\t\tif largePacket != nil { rawBytes = largePacket }"),
-        ("\t\tbuffer.Resize(0, int32(n))", "\t\tif largePacket != nil {\n\t\t\tbuffer.Release()\n\t\t\tbuffer = buf.NewWithSize(int32(max(1, n)))\n\t\t\tcopy(buffer.Extend(int32(n)), rawBytes[:n])\n\t\t}\n\t\tbuffer.Resize(0, int32(n))"),
-    ])
-    worker = os.path.join(xray_dir, "app", "proxyman", "inbound", "worker.go")
-    # This buffer also covers ordinary UDP frontends (e.g. Dokodemo) routed to
-    # Chitanda. Reducing only non-Chitanda inbounds to 16 KiB regressed 200M UDP.
-    patch_once(worker, "UDPPacketBufferSize()", [
-        ("h, err := udp.ListenUDP(ctx, w.address, w.port, w.stream, udp.HubCapacity(256))",
-         "opts := []udp.HubOption{udp.HubCapacity(8192)}\n\tif sized, ok := w.proxy.(interface{ UDPPacketBufferSize() int32 }); ok {\n\t\topts = append(opts, udp.HubPacketSize(sized.UDPPacketBufferSize()))\n\t}\n\th, err := udp.ListenUDP(ctx, w.address, w.port, w.stream, opts...)"),
-        ("pReader, pWriter := pipe.New(pipe.DiscardOverflow(), pipe.WithSizeLimit(16*1024))",
-         "pReader, pWriter := pipe.New(pipe.DiscardOverflow(), pipe.WithSizeLimit(4*1024*1024))"),
-    ])
 
-
-def inject_udp_byte_budget(xray_dir):
-    hub = os.path.join(xray_dir, "transport", "internet", "udp", "hub.go")
-    patch_once(hub, "func (h *Hub) ReleaseQueuedPacket(", [
-        ('"context"', '"context"\n "sync/atomic"'),
-        ("type Hub struct {", "func HubQueueBudget() HubOption { return func(h *Hub) { h.budgeted = true } }\n\ntype Hub struct {\n budgeted bool\n queueBytes int64\n queueDrops uint64"),
-        ("\t\tif largePacket != nil {\n\t\t\tbuffer.Release()", "\t\tif !h.reserveQueueBytes(int64(max(int(buf.Size), 1<<bits.Len(uint(max(1, n)-1))))+128) { buffer.Release(); atomic.AddUint64(&h.queueDrops, 1); continue }\n\t\tif largePacket != nil {\n\t\t\tbuffer.Release()"),
-        ("\t\tif buffer.IsEmpty() {\n\t\t\tbuffer.Release()", "\t\tif buffer.IsEmpty() {\n\t\t\th.ReleaseQueuedPacket(&udp.Packet{Payload: buffer})\n\t\t\tbuffer.Release()"),
-        ("\t\tdefault:\n\t\t\tbuffer.Release()", "\t\tdefault:\n\t\t\th.ReleaseQueuedPacket(payload)\n\t\t\tatomic.AddUint64(&h.queueDrops, 1)\n\t\t\tbuffer.Release()"),
-        ('"sync/atomic"', '"sync/atomic"\n "math/bits"'),
-        ("func (h *Hub) Receive() <-chan *udp.Packet {", '''var globalUDPQueueBytes int64
-
-func (h *Hub) reserveQueueBytes(size int64) bool {
-    if !h.budgeted { return true }
-    for {
-        used := atomic.LoadInt64(&h.queueBytes)
-        if size > (16<<20)-used { return false }
-        if atomic.CompareAndSwapInt64(&h.queueBytes, used, used+size) { break }
-    }
-    for {
-        used := atomic.LoadInt64(&globalUDPQueueBytes)
-        if size > (64<<20)-used { atomic.AddInt64(&h.queueBytes,-size); return false }
-        if atomic.CompareAndSwapInt64(&globalUDPQueueBytes, used, used+size) { return true }
-    }
-}
-
-func (h *Hub) ReleaseQueuedPacket(p *udp.Packet) {
-    if !h.budgeted { return }
-    // Standard buffers retain buf.Size; large native records use the next
-    // bytespool size class. Reserve and release exactly the same amount.
-    size := int64(max(int(buf.Size), 1<<bits.Len(uint(max(1,int(p.Payload.Len()))-1))))+128
-    atomic.AddInt64(&h.queueBytes,-size)
-    atomic.AddInt64(&globalUDPQueueBytes,-size)
-}
-
-func (h *Hub) QueueStats() (int64,uint64) { return atomic.LoadInt64(&h.queueBytes),atomic.LoadUint64(&h.queueDrops) }
-
-func (h *Hub) Receive() <-chan *udp.Packet {'''),
-    ])
-    worker = os.path.join(xray_dir, "app", "proxyman", "inbound", "worker.go")
-    patch_once(worker, "w.hub.ReleaseQueuedPacket(payload)", [
-        ("udp.HubCapacity(8192)", "udp.HubCapacity(8192), udp.HubQueueBudget()"),
-        ("for payload := range receive {", "for payload := range receive {\n\t\tw.hub.ReleaseQueuedPacket(payload)"),
+    patch_once(udp_go, "func (l *udpListener) releaseQueuedPacket(", [
+        ('"context"', '"context"\n\t"math/bits"'),
+        ("udpHubCapacity           = 256", "udpHubCapacity           = 8192"),
+        ("udpSessionPipeBufferSize = 64 * 1024", "udpSessionPipeBufferSize = 4 * 1024 * 1024"),
+        (
+            "\tl := &udpListener{",
+            "\tvar packetSize int32\n"
+            "\tif sized, ok := w.handler.Proxy.(interface{ UDPPacketBufferSize() int32 }); ok {\n"
+            "\t\tif size := sized.UDPPacketBufferSize(); size > buf.Size && size <= 65535 {\n"
+            "\t\t\tpacketSize = size\n"
+            "\t\t}\n"
+            "\t}\n"
+            "\tl := &udpListener{",
+        ),
+        (
+            "\t\trecvOrigDest: recvOrigDest,",
+            "\t\trecvOrigDest: recvOrigDest,\n\t\tpacketSize:   packetSize,\n\t\tbudgeted:     true,",
+        ),
+        (
+            "\trecvOrigDest bool\n\tcache        chan *udp.Packet",
+            "\trecvOrigDest bool\n\tpacketSize   int32\n\tbudgeted     bool\n\tqueueBytes   int64\n\tqueueDrops   uint64\n\tcache        chan *udp.Packet",
+        ),
+        (
+            "\toobBytes := make([]byte, 256)",
+            "\toobBytes := make([]byte, 256)\n\tvar largePacket []byte\n\tif l.packetSize > buf.Size {\n\t\tlargePacket = make([]byte, l.packetSize)\n\t}",
+        ),
+        (
+            "\t\trawBytes := buffer.Extend(buf.Size)",
+            "\t\trawBytes := buffer.Extend(buf.Size)\n\t\tif largePacket != nil {\n\t\t\trawBytes = largePacket\n\t\t}",
+        ),
+        (
+            "\t\tbuffer.Resize(0, int32(n))\n\t\tif buffer.IsEmpty() {\n\t\t\tbuffer.Release()\n\t\t\tcontinue\n\t\t}",
+            "\t\tif n <= 0 {\n"
+            "\t\t\tbuffer.Release()\n"
+            "\t\t\tcontinue\n"
+            "\t\t}\n"
+            "\t\tif !l.reserveQueueBytes(udpPacketBudgetCost(n)) {\n"
+            "\t\t\tatomic.AddUint64(&l.queueDrops, 1)\n"
+            "\t\t\tbuffer.Release()\n"
+            "\t\t\tcontinue\n"
+            "\t\t}\n"
+            "\t\tif largePacket != nil {\n"
+            "\t\t\tbuffer.Release()\n"
+            "\t\t\tbuffer = buf.NewWithSize(int32(max(1, n)))\n"
+            "\t\t\tcopy(buffer.Extend(int32(n)), rawBytes[:n])\n"
+            "\t\t}\n"
+            "\t\tbuffer.Resize(0, int32(n))",
+        ),
+        (
+            "\t\tselect {\n\t\tcase l.cache <- payload:\n\t\tdefault:\n\t\t\tpayload.Payload.Release()\n\t\t}",
+            "\t\tselect {\n\t\tcase l.cache <- payload:\n\t\tdefault:\n\t\t\tl.releaseQueuedPacket(payload)\n\t\t\tatomic.AddUint64(&l.queueDrops, 1)\n\t\t\tpayload.Payload.Release()\n\t\t}",
+        ),
+        (
+            "\t\tfor packet := range l.cache {\n\t\t\tpacket.Payload.Release()\n\t\t}",
+            "\t\tfor packet := range l.cache {\n\t\t\tl.releaseQueuedPacket(packet)\n\t\t\tpacket.Payload.Release()\n\t\t}",
+        ),
+        (
+            "\t\t\tl.handlePacket(packet)",
+            "\t\t\tl.releaseQueuedPacket(packet)\n\t\t\tl.handlePacket(packet)",
+        ),
+        (
+            "func (l *udpListener) Addr() net.Addr { return l.conn.LocalAddr() }",
+            "var globalUDPQueueBytes int64\n\n"
+            "func udpPacketBudgetCost(n int) int64 {\n"
+            "\t// Standard buffers retain buf.Size; large native records use the next\n"
+            "\t// bytespool size class. Reserve and release exactly the same amount.\n"
+            "\treturn int64(max(int(buf.Size), 1<<bits.Len(uint(max(1, n)-1)))) + 128\n"
+            "}\n\n"
+            "func (l *udpListener) reserveQueueBytes(size int64) bool {\n"
+            "\tif !l.budgeted {\n"
+            "\t\treturn true\n"
+            "\t}\n"
+            "\tfor {\n"
+            "\t\tused := atomic.LoadInt64(&l.queueBytes)\n"
+            "\t\tif size > (16<<20)-used {\n"
+            "\t\t\treturn false\n"
+            "\t\t}\n"
+            "\t\tif atomic.CompareAndSwapInt64(&l.queueBytes, used, used+size) {\n"
+            "\t\t\tbreak\n"
+            "\t\t}\n"
+            "\t}\n"
+            "\tfor {\n"
+            "\t\tused := atomic.LoadInt64(&globalUDPQueueBytes)\n"
+            "\t\tif size > (64<<20)-used {\n"
+            "\t\t\tatomic.AddInt64(&l.queueBytes, -size)\n"
+            "\t\t\treturn false\n"
+            "\t\t}\n"
+            "\t\tif atomic.CompareAndSwapInt64(&globalUDPQueueBytes, used, used+size) {\n"
+            "\t\t\treturn true\n"
+            "\t\t}\n"
+            "\t}\n"
+            "}\n\n"
+            "func (l *udpListener) releaseQueuedPacket(p *udp.Packet) {\n"
+            "\tif !l.budgeted || p == nil || p.Payload == nil {\n"
+            "\t\treturn\n"
+            "\t}\n"
+            "\tsize := udpPacketBudgetCost(int(p.Payload.Len()))\n"
+            "\tatomic.AddInt64(&l.queueBytes, -size)\n"
+            "\tatomic.AddInt64(&globalUDPQueueBytes, -size)\n"
+            "}\n\n"
+            "func (l *udpListener) queueStats() (int64, uint64) {\n"
+            "\treturn atomic.LoadInt64(&l.queueBytes), atomic.LoadUint64(&l.queueDrops)\n"
+            "}\n\n"
+            "func (l *udpListener) Addr() net.Addr { return l.conn.LocalAddr() }",
+        ),
     ])
 
 
 def inject_xray(xray_dir, chitanda_dir):
     print(f"[*] Injecting Chitanda protocol into Xray-core: {xray_dir}")
-    inject_udp_packet_size(xray_dir)
-    inject_udp_byte_budget(xray_dir)
+    inject_udp_listener(xray_dir)
+    inbound_dir = os.path.join(xray_dir, "app", "proxyman", "inbound")
     for fname in sorted(os.listdir(os.path.join(chitanda_dir, "integration", "xray_udp_hub"))):
         if fname.endswith("_test.go"):
-            shutil.copy2(os.path.join(chitanda_dir, "integration", "xray_udp_hub", fname),
-                         os.path.join(xray_dir, "transport", "internet", "udp", fname))
+            shutil.copy2(
+                os.path.join(chitanda_dir, "integration", "xray_udp_hub", fname),
+                os.path.join(inbound_dir, fname),
+            )
     proxy_dir = os.path.join(xray_dir, "proxy", "chitanda")
     conf_dir = os.path.join(xray_dir, "infra", "conf")
     os.makedirs(proxy_dir, exist_ok=True)
     os.makedirs(conf_dir, exist_ok=True)
-    
+
     # 1. Copy the adapter and its regression tests into proxy/chitanda/.
     src_integration = os.path.join(chitanda_dir, "integration", "xray")
     for fname in sorted(os.listdir(src_integration)):
@@ -136,13 +191,13 @@ def inject_xray(xray_dir, chitanda_dir):
         raise RuntimeError("unexpected H2 wire contract test package")
     with open(os.path.join(proxy_dir, "h2_wire_contract_test.go"), "w", encoding="utf-8") as f:
         f.write(wire_source.replace("package client_test\n", "package chitanda_test\n", 1))
-        
+
     # 2. Copy chitanda.go -> infra/conf/chitanda.go
     src_conf_dir = os.path.join(chitanda_dir, "integration", "xray_conf")
     for fname in sorted(os.listdir(src_conf_dir)):
         if fname.endswith(".go"):
             shutil.copy2(os.path.join(src_conf_dir, fname), os.path.join(conf_dir, fname))
-    
+
     # 3. Patch infra/conf/xray.go
     xray_conf_go = os.path.join(conf_dir, "xray.go")
     if not os.path.isfile(xray_conf_go):
@@ -162,18 +217,24 @@ def inject_xray(xray_dir, chitanda_dir):
         f.write(content)
     print(f"  [+] Verified {xray_conf_go} inbound/outbound JSON loaders")
 
-    # 4. Patch main/distro/all/all.go
-    all_go = os.path.join(xray_dir, "main", "distro", "all", "all.go")
-    if not os.path.isfile(all_go):
-        raise RuntimeError(f"Missing Xray distro registry: {all_go}")
-    with open(all_go, "r", encoding="utf-8") as f:
+    # 4. Patch core/creators.go (Xray v26.12+ replaced main/distro/all + common.RegisterConfig)
+    creators_go = os.path.join(xray_dir, "core", "creators.go")
+    if not os.path.isfile(creators_go):
+        raise RuntimeError(f"Missing Xray creator registry: {creators_go}")
+    with open(creators_go, "r", encoding="utf-8") as f:
         content = f.read()
-    target_import = '_ "github.com/xtls/xray-core/proxy/vless/outbound"'
-    new_import = '_ "github.com/xtls/xray-core/proxy/chitanda"\n\t' + target_import
-    content = replace_unique(content, target_import, new_import, "Chitanda distro")
-    with open(all_go, "w", encoding="utf-8") as f:
+    import_anchor = '\t"github.com/xtls/xray-core/proxy/dns"'
+    import_line = '\t"github.com/xtls/xray-core/proxy/chitanda"\n'
+    content = replace_unique(content, import_anchor, import_line + import_anchor, "Chitanda proxy import")
+    inbound_creator_anchor = '\tserial.GetMessageType((*dokodemo.Config)(nil)):'
+    inbound_creator_line = '\tserial.GetMessageType((*chitanda.InboundConfig)(nil)):                   inboundCreator(chitanda.NewInboundHandler),\n'
+    content = replace_unique(content, inbound_creator_anchor, inbound_creator_line + inbound_creator_anchor, "Chitanda inbound creator")
+    outbound_creator_anchor = '\tserial.GetMessageType((*dns.Config)(nil)):'
+    outbound_creator_line = '\tserial.GetMessageType((*chitanda.OutboundConfig)(nil)):                  outboundCreator(chitanda.NewOutboundHandler),\n'
+    content = replace_unique(content, outbound_creator_anchor, outbound_creator_line + outbound_creator_anchor, "Chitanda outbound creator")
+    with open(creators_go, "w", encoding="utf-8") as f:
         f.write(content)
-    print(f"  [+] Verified {all_go} Chitanda distro registration")
+    print(f"  [+] Verified {creators_go} Chitanda creator registration")
 
     # 5. Patch go.mod
     go_mod = os.path.join(xray_dir, "go.mod")
@@ -187,13 +248,14 @@ def inject_xray(xray_dir, chitanda_dir):
     requirement = f"{module_name} v0.0.0-unpublished"
     if replacement not in content and module_name not in content:
         content += f"\n{replacement}\n"
-        content += f"\nrequire (\n\t{requirement}\n\tgithub.com/quic-go/quic-go v0.59.0\n)\n"
+        content += f"\nrequire (\n\t{requirement}\n\tgithub.com/quic-go/quic-go v0.61.0\n)\n"
     elif content.count(replacement) != 1 or content.count(requirement) != 1:
         raise RuntimeError("Incomplete or conflicting Chitanda go.mod integration")
     with open(go_mod, "w", encoding="utf-8") as f:
         f.write(content)
 
     print("[*] Injection into Xray-core completed successfully!")
+
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:

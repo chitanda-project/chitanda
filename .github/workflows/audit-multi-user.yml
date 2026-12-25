@@ -69,6 +69,7 @@ jobs:
         run: |
           go test -mod=vendor -race ./proxy/chitanda -count=1 -timeout=180s
           go test -mod=vendor -race ./infra/conf -run Chitanda -count=1 -timeout=120s
+          go test -mod=vendor -race ./app/proxyman/inbound -run Chitanda -count=1 -timeout=120s
           # Dependency tests are stripped by go mod vendor, not run by default.
           cp "$GITHUB_WORKSPACE"/pkg/client/*_test.go vendor/github.com/violetaini/chitanda/pkg/client/
           cp "$GITHUB_WORKSPACE"/pkg/connio/*_test.go vendor/github.com/violetaini/chitanda/pkg/connio/
