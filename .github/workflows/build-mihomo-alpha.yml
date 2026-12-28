@@ -108,6 +108,9 @@ jobs:
           go mod tidy
           python3 "$GITHUB_WORKSPACE/scripts/prepare-mihomo-quic.py" "$PWD" "$GITHUB_WORKSPACE"
           python3 -m unittest discover -s "$GITHUB_WORKSPACE/scripts" -p 'test_*.py'
+          # Upstream override_expr uses a dynamic format. Keep the other vet analyzers.
+          go vet -printf=false ./adapter/provider
+          go test -vet=off -race ./adapter/provider -run '^TestChitandaAutomaticHealthIsolation$' -count=1 -timeout 120s
           go test -race ./config ./adapter/outbound ./listener/sing_tun ./listener/socks ./tunnel -run 'Chitanda|RegressionMihomo' -count=1 -timeout 120s
           go test -race github.com/quic-go/quic-go github.com/quic-go/quic-go/http3 -count=1 -timeout 120s
 
@@ -238,6 +241,10 @@ jobs:
           name: "Mihomo Prerelease-Alpha (${{ steps.upstream_check.outputs.short_sha }})"
           body: |
             Automated build of **MetaCubeX/mihomo** `Alpha` branch with native **Chitanda Protocol** integrated.
+
+            ### OpenClash / ECMPilot
+            - Linux 上使用 Chitanda stream 和默认拨号器时，自动健康检查可以绕过 ECMPilot 优选库存。手动测速和业务流量保留原有策略。
+            - [适用条件及验证方式](https://github.com/${{ github.repository }}/blob/${{ github.sha }}/integration/mihomo/health/README.md)
 
             ### RawStream 按需缓冲（2026-10-16 第三轮）
             - 小流量 RawStream 连接不再预占 bulk 记录缓冲；服务端关闭修复需另更新 Xray/SDK。协议和分块/flush 策略不变，可分步升级。

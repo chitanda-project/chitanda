@@ -1,0 +1,12 @@
+package constant
+
+import "context"
+
+type autoHealthKey struct{}
+
+// WithAutoHealth marks scheduled and failure-triggered checks only.
+// API delay requests and user traffic keep the normal dialer.
+func WithAutoHealth(ctx context.Context) context.Context {
+	return context.WithValue(ctx, autoHealthKey{}, true)
+}
+func IsAutoHealth(ctx context.Context) bool { return ctx.Value(autoHealthKey{}) == true }

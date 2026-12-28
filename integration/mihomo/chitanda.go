@@ -191,9 +191,7 @@ func (c *Chitanda) getClient() (*client.Client, error) {
 		LookName:           strings.TrimSpace(c.option.LookName),
 		Cipher:             cipherName,
 		UDPPorts:           c.option.UDPPorts,
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			return c.dialer.DialContext(ctx, network, addr)
-		},
+		DialContext:        c.dialChitanda,
 		DialPacket: func(ctx context.Context, remote *net.UDPAddr) (net.PacketConn, error) {
 			return c.dialer.ListenPacket(ctx, "udp", ":0", remote.AddrPort())
 		},

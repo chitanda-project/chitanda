@@ -2,6 +2,7 @@
 import os
 import sys
 import shutil
+from pathlib import Path
 
 
 def patch_udp_sender_queue(mihomo_dir):
@@ -188,8 +189,60 @@ def patch_tun_icmp_rule_selection(mihomo_dir):
         f.write(content.replace(original, patched, 1))
 
 
+def patch_automatic_health(mihomo_dir, chitanda_dir):
+    """Keep manual API tests separate from scheduled/failure-triggered checks."""
+    source = Path(chitanda_dir) / "integration" / "mihomo" / "health"
+    root = Path(mihomo_dir)
+    changes = {
+        "adapter/provider/healthcheck.go": [
+            ("\tsingleDo       *singledo.Single[struct{}]\n",
+             "\tsingleDo       *singledo.Single[struct{}]\n\tmanualDo       *singledo.Single[struct{}]\n"),
+            ("\t\tsingleDo:       singledo.NewSingle[struct{}](time.Second),\n",
+             "\t\tsingleDo:       singledo.NewSingle[struct{}](time.Second),\n"
+             "\t\tmanualDo:       singledo.NewSingle[struct{}](time.Second),\n"),
+            ("func (hc *HealthCheck) check() {\n",
+             "func (hc *HealthCheck) check() {\n"
+             "\thc.runCheck(C.WithAutoHealth(hc.ctx), hc.singleDo)\n}\n\n"
+             "func (hc *HealthCheck) runCheck(ctx context.Context, group *singledo.Single[struct{}]) {\n"),
+            ("hc.singleDo.Do(", "group.Do("),
+            ("hc.execute(b, hc.url,", "hc.execute(ctx, b, hc.url,"),
+            ("hc.execute(b, url,", "hc.execute(ctx, b, url,"),
+            ("func (hc *HealthCheck) execute(b ", "func (hc *HealthCheck) execute(parent context.Context, b "),
+            ("context.WithTimeout(hc.ctx, hc.timeout)", "context.WithTimeout(parent, hc.timeout)"),
+        ],
+        "adapter/provider/provider.go": [
+            ("func (bp *baseProvider) HealthCheck() {\n\tbp.healthCheck.check()\n}",
+             "func (bp *baseProvider) HealthCheck() {\n"
+             "\thc := bp.healthCheck\n\thc.runCheck(hc.ctx, hc.manualDo)\n}\n\n"
+             "func (bp *baseProvider) AutomaticHealthCheck() {\n\tbp.healthCheck.check()\n}"),
+        ],
+        "adapter/outboundgroup/groupbase.go": [
+            ("\t\t\tproxyProvider.HealthCheck()\n",
+             "\t\t\tif auto, ok := proxyProvider.(interface{ AutomaticHealthCheck() }); ok {\n"
+             "\t\t\t\tauto.AutomaticHealthCheck()\n"
+             "\t\t\t} else {\n\t\t\t\tproxyProvider.HealthCheck()\n\t\t\t}\n"),
+        ],
+    }
+    pending = {}
+    for relative, replacements in changes.items():
+        path = root / relative
+        text = path.read_text(encoding="utf-8")
+        for old, new in replacements:
+            if text.count(new) == 1 and text.count(old) == new.count(old):
+                continue
+            if text.count(old) != 1 or new in text:
+                raise RuntimeError(f"unexpected Mihomo health check hook in {relative}: {old!r}")
+            text = text.replace(old, new, 1)
+        pending[path] = text
+    for path, text in pending.items():
+        path.write_bytes(text.encode("utf-8"))
+    shutil.copyfile(source / "auto_health.go.in", root / "constant" / "chitanda_health.go")
+    shutil.copyfile(source / "auto_health_test.go.in", root / "adapter/provider/chitanda_health_test.go")
+
+
 def inject_mihomo(mihomo_dir, chitanda_dir):
     print(f"[*] Injecting Chitanda adapter into Mihomo: {mihomo_dir}")
+    patch_automatic_health(mihomo_dir, chitanda_dir)
     patch_udp_sender_queue(mihomo_dir)
     patch_udp_compaction(mihomo_dir)
     patch_udp_tracker_batch_accounting(mihomo_dir)

@@ -1,0 +1,33 @@
+package provider
+
+import (
+	"context"
+	"testing"
+
+	"github.com/metacubex/mihomo/common/utils"
+	C "github.com/metacubex/mihomo/constant"
+)
+
+type recordHealth struct {
+	C.Proxy
+	result chan bool
+}
+
+func (p *recordHealth) Name() string                      { return "test" }
+func (p *recordHealth) AliveForTestUrl(string) bool       { return true }
+func (p *recordHealth) LastDelayForTestUrl(string) uint16 { return 1 }
+func (p *recordHealth) URLTest(ctx context.Context, _ string, _ utils.IntRanges[uint16]) (uint16, error) {
+	p.result <- C.IsAutoHealth(ctx)
+	return 1, nil
+}
+func TestChitandaAutomaticHealthIsolation(t *testing.T) {
+	p := &recordHealth{result: make(chan bool, 2)}
+	hc := NewHealthCheck([]C.Proxy{p}, "http://test.invalid", 500, 15, true, nil)
+	defer hc.close()
+	bp := &baseProvider{healthCheck: hc}
+	bp.AutomaticHealthCheck()
+	bp.HealthCheck()
+	if len(p.result) != 2 || !<-p.result || <-p.result {
+		t.Fatal("manual and automatic checks not isolated")
+	}
+}
